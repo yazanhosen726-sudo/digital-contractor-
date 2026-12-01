@@ -193,6 +193,142 @@ export type Database = {
         }
         Relationships: []
       }
+      boq_items: {
+        Row: {
+          basis: string
+          boq_id: string
+          calculated_quantity: number | null
+          category: string | null
+          created_at: string
+          created_by: string
+          description: string | null
+          id: string
+          item_number: string
+          notes: string | null
+          org_id: string
+          quantity: number | null
+          section: string
+          sort_order: number
+          takeoff_item_id: string | null
+          unit: string | null
+        }
+        Insert: {
+          basis: string
+          boq_id: string
+          calculated_quantity?: number | null
+          category?: string | null
+          created_at?: string
+          created_by?: string
+          description?: string | null
+          id?: string
+          item_number?: string
+          notes?: string | null
+          org_id: string
+          quantity?: number | null
+          section: string
+          sort_order?: number
+          takeoff_item_id?: string | null
+          unit?: string | null
+        }
+        Update: {
+          basis?: string
+          boq_id?: string
+          calculated_quantity?: number | null
+          category?: string | null
+          created_at?: string
+          created_by?: string
+          description?: string | null
+          id?: string
+          item_number?: string
+          notes?: string | null
+          org_id?: string
+          quantity?: number | null
+          section?: string
+          sort_order?: number
+          takeoff_item_id?: string | null
+          unit?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "boq_items_boq_id_fkey"
+            columns: ["boq_id"]
+            isOneToOne: false
+            referencedRelation: "boqs"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "boq_items_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "boq_items_takeoff_item_id_fkey"
+            columns: ["takeoff_item_id"]
+            isOneToOne: false
+            referencedRelation: "takeoff_items"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      boqs: {
+        Row: {
+          created_at: string
+          created_by: string
+          id: string
+          issued_at: string | null
+          org_id: string
+          project_id: string
+          reference: string | null
+          revision: number
+          series_id: string
+          status: string
+          title: string
+        }
+        Insert: {
+          created_at?: string
+          created_by?: string
+          id?: string
+          issued_at?: string | null
+          org_id: string
+          project_id: string
+          reference?: string | null
+          revision?: number
+          series_id?: string
+          status?: string
+          title: string
+        }
+        Update: {
+          created_at?: string
+          created_by?: string
+          id?: string
+          issued_at?: string | null
+          org_id?: string
+          project_id?: string
+          reference?: string | null
+          revision?: number
+          series_id?: string
+          status?: string
+          title?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "boqs_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "boqs_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       budget_revisions: {
         Row: {
           amount_delta: number
@@ -799,6 +935,63 @@ export type Database = {
           },
         ]
       }
+      measurement_review_events: {
+        Row: {
+          action: string
+          actor_id: string
+          candidate_id: string
+          corrected_unit: string | null
+          corrected_value: number | null
+          created_at: string
+          document_id: string
+          id: string
+          note: string | null
+          org_id: string
+          source_checksum: string
+        }
+        Insert: {
+          action: string
+          actor_id?: string
+          candidate_id: string
+          corrected_unit?: string | null
+          corrected_value?: number | null
+          created_at?: string
+          document_id: string
+          id?: string
+          note?: string | null
+          org_id: string
+          source_checksum: string
+        }
+        Update: {
+          action?: string
+          actor_id?: string
+          candidate_id?: string
+          corrected_unit?: string | null
+          corrected_value?: number | null
+          created_at?: string
+          document_id?: string
+          id?: string
+          note?: string | null
+          org_id?: string
+          source_checksum?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "measurement_review_events_document_id_fkey"
+            columns: ["document_id"]
+            isOneToOne: false
+            referencedRelation: "documents"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "measurement_review_events_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       milestones: {
         Row: {
           completed_at: string | null
@@ -1350,6 +1543,124 @@ export type Database = {
             columns: ["org_id"]
             isOneToOne: false
             referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      takeoff_item_sources: {
+        Row: {
+          candidate_id: string
+          created_at: string
+          document_id: string
+          id: string
+          item_id: string
+          occurrence: number
+          org_id: string
+          source_checksum: string
+        }
+        Insert: {
+          candidate_id: string
+          created_at?: string
+          document_id: string
+          id?: string
+          item_id: string
+          occurrence?: number
+          org_id: string
+          source_checksum: string
+        }
+        Update: {
+          candidate_id?: string
+          created_at?: string
+          document_id?: string
+          id?: string
+          item_id?: string
+          occurrence?: number
+          org_id?: string
+          source_checksum?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "takeoff_item_sources_document_id_fkey"
+            columns: ["document_id"]
+            isOneToOne: false
+            referencedRelation: "documents"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "takeoff_item_sources_item_id_fkey"
+            columns: ["item_id"]
+            isOneToOne: false
+            referencedRelation: "takeoff_items"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "takeoff_item_sources_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      takeoff_items: {
+        Row: {
+          basis: string
+          category: string | null
+          created_at: string
+          created_by: string
+          factor: number | null
+          id: string
+          manual_quantity: number | null
+          method: string | null
+          name: string
+          notes: string | null
+          org_id: string
+          project_id: string
+          unit: string
+        }
+        Insert: {
+          basis: string
+          category?: string | null
+          created_at?: string
+          created_by?: string
+          factor?: number | null
+          id?: string
+          manual_quantity?: number | null
+          method?: string | null
+          name: string
+          notes?: string | null
+          org_id: string
+          project_id: string
+          unit: string
+        }
+        Update: {
+          basis?: string
+          category?: string | null
+          created_at?: string
+          created_by?: string
+          factor?: number | null
+          id?: string
+          manual_quantity?: number | null
+          method?: string | null
+          name?: string
+          notes?: string | null
+          org_id?: string
+          project_id?: string
+          unit?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "takeoff_items_org_id_fkey"
+            columns: ["org_id"]
+            isOneToOne: false
+            referencedRelation: "organizations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "takeoff_items_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
             referencedColumns: ["id"]
           },
         ]
