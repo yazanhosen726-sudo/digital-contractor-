@@ -25,6 +25,7 @@ export function DrawingMeasurements({ extraction, events, canExtract, canWrite, 
         <Badge variant="secondary">Pending {totals.pending}</Badge>
         <Badge variant="outline">Rejected {totals.rejected}</Badge>
       </div>
+      {extraction.error && <div className="flex flex-wrap items-center gap-2" role="alert"><span className="text-destructive">{extraction.error}</span>{canExtract && <Button variant="outline" size="sm" disabled={busy} onClick={onExtract}>Retry extraction</Button>}</div>}
       <Button variant="outline" size="sm" onClick={() => setReviewing(true)}>{canWrite ? "Verify measurements" : "View measurements"}</Button>
       <details>
         <summary className="cursor-pointer text-muted-foreground">Extraction notes</summary>

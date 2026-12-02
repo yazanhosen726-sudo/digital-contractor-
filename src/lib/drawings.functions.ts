@@ -4,7 +4,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database, Json } from "@/integrations/supabase/types";
 import { assertDrawingAccess, validatePdf, type PdfInspection } from "./drawings";
-import { extractMeasurements, MEASUREMENT_VERSION } from "./measurements";
+import { MEASUREMENT_VERSION } from "./measurements";
 
 const drawingInput = z.object({ documentId: z.string().uuid(), projectId: z.string().uuid() });
 
@@ -78,8 +78,9 @@ export const inspectDrawing = createServerFn({ method: "POST" })
       if (checksum !== previous["checksum"]) throw new Error("Source checksum changed. Upload a new revision instead.");
       const { inspectPdf } = await import("./pdf-inspection.server");
       const inspection = await inspectPdf(bytes);
-      const measurements = extractMeasurements(inspection, checksum);
-      const { error } = await supabase.from("documents").update({ status: "needs_review", extraction_model: "unpdf-1.4.0", extracted_data: { ...previous, inspection: inspection as unknown as Json, measurements: measurements as unknown as Json, attempts: [...attempts, { startedAt: now, finishedAt: new Date().toISOString(), status: "needs_review" }] }, extraction_issues: inspection.warnings }).eq("id", document.id);
+      const { extractDrawing } = await import("./drawing-ocr.server");
+      const measurements = await extractDrawing(bytes, document.file_name, inspection, checksum);
+      const { error } = await supabase.from("documents").update({ status: "needs_review", extraction_model: measurements.ocr?.model ? `unpdf-1.4.0+${measurements.ocr.model}` : "unpdf-1.4.0", extracted_data: { ...previous, inspection: inspection as unknown as Json, measurements: measurements as unknown as Json, attempts: [...attempts, { startedAt: now, finishedAt: new Date().toISOString(), status: "needs_review" }] }, extraction_issues: inspection.warnings }).eq("id", document.id);
       if (error) throw new Error("Could not save inspection. Retry inspection.");
       return { id: document.id, status: "needs_review" };
     } catch (error) {
@@ -100,8 +101,13 @@ export const extractDrawingMeasurements = createServerFn({ method: "POST" })
     const checksum = previous["checksum"];
     if (!inspection || typeof inspection !== "object" || typeof checksum !== "string") throw new Error("Inspect this drawing before extracting measurements.");
     const existing = previous["measurements"];
-    if (existing && typeof existing === "object" && !Array.isArray(existing) && existing["version"] === MEASUREMENT_VERSION) return { id: document.id, status: existing["status"] };
-    const measurements = extractMeasurements(inspection as unknown as PdfInspection, checksum);
+    if (existing && typeof existing === "object" && !Array.isArray(existing) && existing["version"] === MEASUREMENT_VERSION && !existing["error"]) return { id: document.id, status: existing["status"] };
+    const { data: blob, error: downloadError } = await supabase.storage.from("documents").download(document.storage_path);
+    if (downloadError || !blob) throw new Error("Source file is unavailable. Upload it again.");
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    validatePdf(bytes, document.file_name);
+    const { extractDrawing } = await import("./drawing-ocr.server");
+    const measurements = await extractDrawing(bytes, document.file_name, inspection as unknown as PdfInspection, checksum);
     const { error } = await supabase.from("documents").update({ extracted_data: { ...previous, measurements: measurements as unknown as Json } }).eq("id", document.id);
     if (error) throw new Error("Could not save measurements. Try again.");
     return { id: document.id, status: measurements.status };

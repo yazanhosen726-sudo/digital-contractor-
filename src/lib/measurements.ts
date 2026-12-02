@@ -1,25 +1,26 @@
 import type { PdfInspection, TextEvidence } from "./drawings";
 
-export const MEASUREMENT_VERSION = 1;
+export const MEASUREMENT_VERSION = 2;
 export const REVIEW_UNITS = ["mm", "cm", "m", "ft", "in"] as const;
 export type MeasurementStatus = "completed" | "partially_completed" | "requires_verification" | "failed";
 export const measurementStatusLabels: Record<MeasurementStatus, string> = {
   completed: "Completed", partially_completed: "Partially completed", requires_verification: "Requires verification", failed: "Failed",
 };
-type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" } };
+type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" | "Not located (text recognition)"; description?: string } };
 export type MeasurementCandidate = Source & {
   id: string; value: number; unit: (typeof REVIEW_UNITS)[number] | null;
-  method: "explicit_text_annotation" | "labeled_unitless_annotation";
+  method: "explicit_text_annotation" | "labeled_unitless_annotation" | "ocr_text_recognition";
   confidence: "medium" | "low"; confidenceBasis: string;
   verification: "required"; verificationReasons: string[];
 };
 export type MeasurementExtraction = {
-  version: 1; extractedAt: string; sourceChecksum: string; status: MeasurementStatus;
+  version: 2; extractedAt: string; sourceChecksum: string; status: MeasurementStatus;
   candidates: MeasurementCandidate[];
   pages: { page: number; contentType: "image_based" | "mixed" | "text_or_vector" | "empty";
     vectorOperators: number; imageOperators: number; scaleEvidence: Source[]; unitEvidence: Source[] }[];
-  warnings: string[]; error?: string;
+  warnings: string[]; error?: string; ocr?: { model: string; pages: number[]; readings: number; error?: string };
 };
+export type OcrReading = { page: number; text: string; value: number | null; unit: string | null; kind: string; context: string; legibility: string };
 const MAX_CANDIDATES = 2000;
 const numeric = "(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
 const amount = "(?:\\d+\\s+\\d+\\/\\d+|\\d+\\/\\d+|" + numeric + ")";
@@ -100,4 +101,37 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
     ...(!candidates.length ? ["No supported written measurements found. This does not establish that the drawing has no dimensions."] : [])];
   return { version: MEASUREMENT_VERSION, extractedAt: new Date().toISOString(), sourceChecksum,
     status: candidates.length ? (unsupported || capped ? "partially_completed" : "requires_verification") : (unsupported ? "requires_verification" : "completed"), candidates, pages, warnings };
+}
+const LENGTH_UNITS = new Set<string>(REVIEW_UNITS);
+/** Adds text-recognition readings from image-based pages as unverified, low-confidence candidates. */
+export function withOcrReadings(extraction: MeasurementExtraction, ocr: { model: string; pages: number[]; readings: OcrReading[] } | { pages: number[]; error: string }): MeasurementExtraction {
+  if ("error" in ocr) {
+    return { ...extraction, status: extraction.candidates.length ? "partially_completed" : "failed", error: ocr.error,
+      ocr: { model: "", pages: ocr.pages, readings: 0, error: ocr.error }, warnings: [...extraction.warnings, ocr.error] };
+  }
+  const candidates = [...extraction.candidates];
+  const pages = extraction.pages.map(p => ({ ...p, scaleEvidence: [...p.scaleEvidence], unitEvidence: [...p.unitEvidence] }));
+  let used = 0;
+  for (const r of ocr.readings) {
+    const page = pages.find(p => p.page === r.page);
+    const text = typeof r.text === "string" ? r.text.trim().slice(0, 200) : "";
+    if (!page || !ocr.pages.includes(r.page) || !text) continue;
+    const src: Source = { page: r.page, text, textItemIndexes: [], location: { x: 0, y: 0, width: 0, height: 0, coordinateSystem: "Not located (text recognition)", description: String(r.context ?? "").slice(0, 200) } };
+    if (r.kind === "scale") { page.scaleEvidence.push(src); used++; continue; }
+    if (r.kind === "unit_note") { page.unitEvidence.push(src); used++; continue; }
+    if (typeof r.value !== "number" || !Number.isFinite(r.value) || r.value <= 0 || candidates.length >= MAX_CANDIDATES) continue;
+    const unit = r.unit && LENGTH_UNITS.has(r.unit) ? r.unit as MeasurementCandidate["unit"] : null;
+    candidates.push({ ...src, id: `p${r.page}-ocr${candidates.length + 1}`, value: r.value, unit, method: "ocr_text_recognition", confidence: "low",
+      confidenceBasis: `Read by AI text recognition (${ocr.model}) from a scanned page; legibility reported as ${r.legibility}. Check against the drawing.`,
+      verification: "required", verificationReasons: ["Read from an image by text recognition; the value may be misread.", "Drawing scale has not been human-verified.", "Annotation meaning and associated drawing element require review.",
+        ...(r.kind === "area" ? ["Printed as an area; confirm how it should be used before approval."] : []),
+        ...(r.kind === "room_dimensions" ? ["Room dimension string; only the first number was taken as the value."] : []),
+        ...(unit ? [] : ["Measurement unit is missing; choose it during review."])] });
+    used++;
+  }
+  const added = candidates.length - extraction.candidates.length;
+  const warnings = [...extraction.warnings.filter(w => !w.startsWith("Image content") && !(added && w.startsWith("No supported written"))),
+    `Scanned pages ${ocr.pages.join(", ")} were read by AI text recognition: ${added} candidate(s) from ${ocr.readings.length} reading(s). Recognised text has no page coordinates and must be checked against the drawing.`];
+  return { ...extraction, candidates, pages, warnings, ocr: { model: ocr.model, pages: ocr.pages, readings: used },
+    status: "requires_verification" };
 }
