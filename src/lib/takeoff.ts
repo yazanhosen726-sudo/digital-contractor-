@@ -70,10 +70,28 @@ export function resolveSources(sources: SourceRef[], catalog: CatalogMeasurement
   });
 }
 
-function sameUnit(measurements: CatalogMeasurement[]): ReviewUnit {
-  const unit = measurements[0]!.unit;
-  if (measurements.some(item => item.unit !== unit)) throw new Error("These measurements use different units. Use measurements in one unit for this item.");
-  return unit;
+type LinearUnit = "mm" | "cm" | "m" | "ft" | "in";
+const METRES_PER_UNIT: Record<LinearUnit, number> = { mm: 0.001, cm: 0.01, m: 1, ft: 0.3048, in: 0.0254 };
+
+function unitDimension(unit: TakeoffUnit): 0 | 1 | 2 | 3 {
+  if (unit === "ea") return 0;
+  if (unit.endsWith("3")) return 3;
+  if (unit.endsWith("2")) return 2;
+  return 1;
+}
+
+function linearUnit(unit: TakeoffUnit): LinearUnit {
+  return unit.replace(/[23]$/, "") as LinearUnit;
+}
+
+function convertLength(value: number, from: ReviewUnit, to: LinearUnit): number {
+  return value * METRES_PER_UNIT[from] / METRES_PER_UNIT[to];
+}
+
+function convertedValues(measurements: CatalogMeasurement[], target: TakeoffUnit): number[] {
+  if (unitDimension(target) !== 1) throw new Error(`These measurements cannot be converted to ${target}.`);
+  const unit = linearUnit(target);
+  return measurements.map(measurement => convertLength(measurement.value, measurement.unit, unit));
 }
 
 function requireUnit(actual: string, expected: TakeoffUnit) {
@@ -92,13 +110,11 @@ export function calculateQuantity(
   switch (spec.method) {
     case "individual": {
       if (measurements.length !== 1) throw new Error("An individual item needs exactly one approved measurement.");
-      requireUnit(measurements[0]!.unit, spec.unit);
-      return round(measurements[0]!.value);
+      return round(convertedValues(measurements, spec.unit)[0]!);
     }
     case "sum": {
       if (measurements.length < 1) throw new Error("Add at least one approved measurement.");
-      requireUnit(sameUnit(measurements), spec.unit);
-      return round(measurements.reduce((total, item) => total + item.value, 0));
+      return round(convertedValues(measurements, spec.unit).reduce((total, value) => total + value, 0));
     }
     case "count": {
       if (measurements.length < 1) throw new Error("Add at least one approved measurement.");
@@ -108,21 +124,19 @@ export function calculateQuantity(
     case "multiply": {
       if (measurements.length < 1) throw new Error("Add at least one approved measurement.");
       if (spec.factor === null || !Number.isFinite(spec.factor) || spec.factor <= 0) throw new Error("Enter a multiplier greater than zero.");
-      const unit = sameUnit(measurements);
-      requireUnit(unit, spec.unit);
-      return round(measurements.reduce((total, item) => total + item.value, 0) * spec.factor);
+      return round(convertedValues(measurements, spec.unit).reduce((total, value) => total + value, 0) * spec.factor);
     }
     case "area": {
       requireIndependent(measurements, 2, "An area");
-      const unit = sameUnit(measurements);
-      requireUnit(`${unit}2`, spec.unit);
-      return round(measurements[0]!.value * measurements[1]!.value);
+      if (unitDimension(spec.unit) !== 2) throw new Error("Area measurements require an area unit.");
+      const unit = linearUnit(spec.unit);
+      return round(measurements.reduce((total, measurement) => total * convertLength(measurement.value, measurement.unit, unit), 1));
     }
     case "volume": {
       requireIndependent(measurements, 3, "A volume");
-      const unit = sameUnit(measurements);
-      requireUnit(`${unit}3`, spec.unit);
-      return round(measurements.reduce((total, item) => total * item.value, 1));
+      if (unitDimension(spec.unit) !== 3) throw new Error("Volume measurements require a volume unit.");
+      const unit = linearUnit(spec.unit);
+      return round(measurements.reduce((total, measurement) => total * convertLength(measurement.value, measurement.unit, unit), 1));
     }
   }
 }

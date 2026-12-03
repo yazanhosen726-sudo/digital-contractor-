@@ -14,6 +14,8 @@ export type BoqLine = {
   quantity: number | null;
   calculatedQuantity: number | null;
   basis: TakeoffBasis;
+  materialUnitRate: number | null;
+  laborUnitRate: number | null;
   notes: string | null;
 };
 
@@ -63,6 +65,8 @@ export function generateBoqLines(items: TakeoffItem[], catalog: CatalogMeasureme
         quantity: value,
         calculatedQuantity: item.basis === "calculated" ? value : null,
         basis: item.basis,
+        materialUnitRate: null,
+        laborUnitRate: null,
         notes: item.notes,
       });
     });

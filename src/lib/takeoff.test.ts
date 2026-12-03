@@ -52,12 +52,13 @@ describe("takeoff calculations", () => {
     expect(calculateQuantity({ method: "sum", unit: "mm", factor: null }, resolveSources(refs("p1-m1", "p1-m2"), catalog))).toBe(5900);
   });
 
-  it("rejects a sum that mixes units", () => {
-    expect(() => calculateQuantity({ method: "sum", unit: "m", factor: null }, resolveSources(refs("p1-m1", "p1-m3"), catalog))).toThrow("different units");
+  it("converts mixed length units into the selected item unit before summing", () => {
+    expect(calculateQuantity({ method: "sum", unit: "m", factor: null }, resolveSources(refs("p1-m1", "p1-m3"), catalog))).toBe(8.5);
+    expect(calculateQuantity({ method: "sum", unit: "mm", factor: null }, resolveSources(refs("p1-m3", "p1-m4"), catalog))).toBe(7500);
   });
 
-  it("rejects an item unit that does not match the measurements", () => {
-    expect(() => calculateQuantity({ method: "sum", unit: "m", factor: null }, resolveSources(refs("p1-m1"), catalog))).toThrow("item unit is m");
+  it("rejects a length item whose selected unit is not a length", () => {
+    expect(() => calculateQuantity({ method: "sum", unit: "m2", factor: null }, resolveSources(refs("p1-m1"), catalog))).toThrow("cannot be converted");
   });
 
   it("multiplies a same-unit sum by an explicit positive factor", () => {
@@ -82,8 +83,9 @@ describe("takeoff calculations", () => {
     expect(() => calculateQuantity({ method: "area", unit: "m2", factor: null }, resolveSources(sources, catalog))).toThrow("different measurements");
   });
 
-  it("rejects area with mixed units", () => {
-    expect(() => calculateQuantity({ method: "area", unit: "m2", factor: null }, resolveSources(refs("p1-m1", "p1-m3"), catalog))).toThrow("different units");
+  it("converts mixed length units when calculating area", () => {
+    expect(calculateQuantity({ method: "area", unit: "m2", factor: null }, resolveSources(refs("p1-m1", "p1-m3"), catalog))).toBe(17.5);
+    expect(calculateQuantity({ method: "area", unit: "mm2", factor: null }, resolveSources(refs("p1-m1", "p1-m3"), catalog))).toBe(17500000);
   });
 
   it("calculates volume from three independent dimensions", () => {

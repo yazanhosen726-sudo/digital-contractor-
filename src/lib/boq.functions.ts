@@ -29,6 +29,8 @@ const lineRow = z.object({
   quantity: z.number().nullable(),
   calculated_quantity: z.number().nullable(),
   basis: z.enum(TAKEOFF_BASES),
+  material_unit_rate: z.number().nullable(),
+  labor_unit_rate: z.number().nullable(),
   notes: z.string().nullable(),
 });
 
@@ -45,7 +47,7 @@ const boqRow = z.object({
   created_at: z.string(),
 });
 
-const LINE_COLUMNS = "id, takeoff_item_id, sort_order, item_number, section, category, description, unit, quantity, calculated_quantity, basis, notes";
+const LINE_COLUMNS = "id, takeoff_item_id, sort_order, item_number, section, category, description, unit, quantity, calculated_quantity, basis, material_unit_rate, labor_unit_rate, notes";
 
 function toLine(row: z.infer<typeof lineRow>): BoqLine {
   return {
@@ -60,6 +62,8 @@ function toLine(row: z.infer<typeof lineRow>): BoqLine {
     quantity: row.quantity,
     calculatedQuantity: row.calculated_quantity,
     basis: row.basis,
+    materialUnitRate: row.material_unit_rate,
+    laborUnitRate: row.labor_unit_rate,
     notes: row.notes,
   };
 }
@@ -76,6 +80,8 @@ function lineValues(line: BoqLineDraft) {
     quantity: line.quantity,
     calculated_quantity: line.calculatedQuantity,
     basis: line.basis,
+    material_unit_rate: line.materialUnitRate,
+    labor_unit_rate: line.laborUnitRate,
     notes: line.notes,
   };
 }
@@ -86,7 +92,7 @@ function fail(error: PostgrestError | null, message: string): never {
   throw new Error(message);
 }
 
-async function loadBoqRow(supabase: Supabase, boqId: string) {
+export async function loadBoqRow(supabase: Supabase, boqId: string) {
   const { data, error } = await legacyClient(supabase).from("boqs").select("id, project_id, org_id, series_id, revision, title, reference, status, issued_at, created_at").eq("id", boqId).maybeSingle();
   if (error) fail(error, "Could not load this BOQ. Try again.");
   if (!data) throw new Error("This BOQ could not be found.");
@@ -99,7 +105,7 @@ async function requireDraft(supabase: Supabase, boqId: string) {
   return boq;
 }
 
-async function loadLines(supabase: Supabase, boqId: string): Promise<BoqLine[]> {
+export async function loadLines(supabase: Supabase, boqId: string): Promise<BoqLine[]> {
   const { data, error } = await legacyClient(supabase).from("boq_items").select(LINE_COLUMNS).eq("boq_id", boqId).order("sort_order", { ascending: true });
   if (error) fail(error, "Could not load the BOQ lines. Try again.");
   return z.array(lineRow).parse(data ?? []).map(toLine);
@@ -234,6 +240,8 @@ const lineInput = z.object({
   description: textInput.optional(),
   unit: z.enum(TAKEOFF_UNITS).optional(),
   quantity: quantityInput.nullable().optional(),
+  materialUnitRate: quantityInput.nullable().optional(),
+  laborUnitRate: quantityInput.nullable().optional(),
   notes: z.string().trim().max(1000).optional(),
 });
 
@@ -251,6 +259,8 @@ export const saveBoqLine = createServerFn({ method: "POST" })
       ...(data.notes !== undefined ? { notes: data.notes || null } : {}),
       ...(data.unit !== undefined ? { unit: data.unit } : {}),
       ...(data.quantity !== undefined ? { quantity: data.quantity === null ? null : round(data.quantity) } : {}),
+      ...(data.materialUnitRate !== undefined ? { material_unit_rate: data.materialUnitRate } : {}),
+      ...(data.laborUnitRate !== undefined ? { labor_unit_rate: data.laborUnitRate } : {}),
     };
 
     if (!data.lineId) {

@@ -159,7 +159,7 @@ export function ProjectTakeoff({ projectId, orgId, canWrite }: { projectId: stri
           item={editing.item}
           open
           onOpenChange={open => { if (!open) setEditing(null); }}
-          onSaved={() => void qc.invalidateQueries({ queryKey: key })}
+          onSaved={async () => { await qc.invalidateQueries({ queryKey: key }); }}
         />
       )}
     </section>

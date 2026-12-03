@@ -26,6 +26,8 @@ type LineDraft = {
   description: string;
   unit: TakeoffUnit | "";
   quantity: string;
+  materialUnitRate: string;
+  laborUnitRate: string;
   notes: string;
 };
 
@@ -37,6 +39,8 @@ function draftFrom(line: BoqLine | null, defaultSection: string, defaultNumber: 
     description: line?.description ?? "",
     unit: line?.unit ?? "",
     quantity: line?.quantity?.toString() ?? "",
+    materialUnitRate: line?.materialUnitRate?.toString() ?? "",
+    laborUnitRate: line?.laborUnitRate?.toString() ?? "",
     notes: line?.notes ?? "",
   };
 }
@@ -70,8 +74,11 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
   }
 
   function parseQuantity(): number | null | "invalid" {
-    const text = draft.quantity.trim();
-    if (text === "") return null;
+    return parseQuantityFor(draft.quantity);
+  }
+
+  function parseQuantityFor(text: string): number | null | "invalid" {
+    if (text.trim() === "") return null;
     const value = Number(text);
     return Number.isFinite(value) && value >= 0 ? value : "invalid";
   }
@@ -79,7 +86,10 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
   async function submit() {
     setError(null);
     const quantity = parseQuantity();
+    const materialUnitRate = parseQuantityFor(draft.materialUnitRate);
+    const laborUnitRate = parseQuantityFor(draft.laborUnitRate);
     if (quantity === "invalid") { setError("Enter a quantity of zero or more."); return; }
+    if (materialUnitRate === "invalid" || laborUnitRate === "invalid") { setError("Enter material and labour rates of zero or more, or leave them blank."); return; }
     if (!draft.section.trim()) { setError("Enter a section name."); return; }
     const quantityChanged = line ? quantity !== line.quantity : quantity !== null;
     setWorking(true);
@@ -95,6 +105,8 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
           notes: draft.notes.trim(),
           ...(!calculated && draft.unit !== "" ? { unit: draft.unit } : {}),
           ...(quantityChanged ? { quantity } : {}),
+          materialUnitRate,
+          laborUnitRate,
         },
       });
       toast.success(line ? "Line saved." : "Line added.");
@@ -180,6 +192,15 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
               {calculated && <span className="text-xs font-normal text-muted-foreground">Changing this value turns the line into a manual entry.</span>}
             </label>
           </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className="grid gap-1 text-sm font-medium">Material unit rate
+              <Input inputMode="decimal" value={draft.materialUnitRate} disabled={!canWrite || working} onChange={e => update("materialUnitRate", e.target.value)} placeholder="Not set" />
+            </label>
+            <label className="grid gap-1 text-sm font-medium">Labour unit rate
+              <Input inputMode="decimal" value={draft.laborUnitRate} disabled={!canWrite || working} onChange={e => update("laborUnitRate", e.target.value)} placeholder="Not set" />
+            </label>
+          </div>
+          <p className="-mt-2 text-xs text-muted-foreground">Blank rates stay missing. Zero is accepted only when explicitly entered.</p>
           <label className="grid gap-1 text-sm font-medium">Notes (optional)
             <Textarea value={draft.notes} maxLength={1000} disabled={!canWrite || working} onChange={e => update("notes", e.target.value)} />
           </label>

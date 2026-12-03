@@ -43,6 +43,13 @@
       "when": 1796099117256,
       "tag": "0005_boq_documents_and_items",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1796272942229,
+      "tag": "0006_boq_costs_and_invoice_draft_lines",
+      "breakpoints": true
     }
   ]
 }

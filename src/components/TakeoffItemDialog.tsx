@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
 import { saveTakeoffItem } from "@/lib/takeoff.functions";
@@ -74,10 +74,11 @@ export function TakeoffItemDialog({ projectId, catalog, item, open, onOpenChange
   item: TakeoffItem | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onSaved: () => void;
+  onSaved: () => void | Promise<void>;
 }) {
   const [draft, setDraft] = useState<Draft>(() => draftFrom(item));
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const save = useServerFn(saveTakeoffItem);
   const preview = itemQuantity(previewItem(draft), catalog);
@@ -106,6 +107,8 @@ export function TakeoffItemDialog({ projectId, catalog, item, open, onOpenChange
   }
 
   async function submit() {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setError(null);
     const category = draft.category.trim();
     const notes = draft.notes.trim();
@@ -131,11 +134,12 @@ export function TakeoffItemDialog({ projectId, catalog, item, open, onOpenChange
         },
       });
       toast.success(item ? "Takeoff item updated." : "Takeoff item added.");
-      onSaved();
+      await onSaved();
       onOpenChange(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not save the takeoff item. Try again.");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
