@@ -16,10 +16,11 @@ import {
 } from "@/lib/boq";
 import { TAKEOFF_UNIT_LABELS } from "@/lib/takeoff";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
+import { badgeVariants } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { BoqLineList, formatBoqNumber } from "@/components/BoqLineList";
 import { BoqLineDialog } from "@/components/BoqLineDialog";
+import { BOQ_COSTS_UNAVAILABLE } from "@/lib/boq-schema";
 
 const STATUS_LABELS = { draft: "Draft", issued: "Issued" } as const;
 
@@ -110,7 +111,7 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
               <span className="flex flex-wrap items-center gap-2">
                 <span>Revision {data.boq.revision}</span>
                 {data.boq.reference && <span>· Ref {data.boq.reference}</span>}
-                <Badge variant={issued ? "default" : "outline"}>{STATUS_LABELS[data.boq.status]}</Badge>
+                <span className={badgeVariants({ variant: issued ? "default" : "outline" })}>{STATUS_LABELS[data.boq.status]}</span>
               </span>
             ) : "Loading BOQ…"}
           </DialogDescription>
@@ -123,6 +124,9 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
           <div className="space-y-6">
             {issued && (
               <p className="rounded-md border bg-muted/40 p-3 text-sm">This revision has been issued and is read-only. Create a new revision to make changes.</p>
+            )}
+            {!data.costingAvailable && (
+              <p role="status" className="rounded-md border bg-muted/40 p-3 text-sm">{BOQ_COSTS_UNAVAILABLE}</p>
             )}
 
             <div className="flex flex-wrap items-center gap-2">
@@ -207,6 +211,7 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
             takeoffItem={editingTakeoff}
             catalog={catalog}
             canWrite={editable}
+            costingAvailable={data.costingAvailable}
             open
             onOpenChange={open => { if (!open) setEditing(null); }}
             onChanged={() => void qc.invalidateQueries({ queryKey: key })}

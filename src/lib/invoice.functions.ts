@@ -1,8 +1,9 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { loadBoqRow, loadLines } from "./boq.functions";
-import { calculateLineCost, summarizeLineCosts } from "./invoice-draft";
+import { loadBoqRow, loadLinesWithSchema } from "./boq.functions";
+import { assertInvoiceDraftSchema, calculateLineCost, summarizeLineCosts } from "./invoice-draft";
+import { BOQ_COSTS_UNAVAILABLE, missingInvoiceDraftSchema } from "./boq-schema";
 
 const dateInput = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Enter a valid date.");
 const rateInput = z.number().finite().min(0).lt(1_000_000_000);
@@ -10,6 +11,7 @@ const notesInput = z.string().trim().max(2000).optional();
 
 function databaseError(error: { code?: string; message: string } | null, fallback: string): never {
   if (error?.code === "42501") throw new Error("You do not have permission to change this invoice draft.");
+  if (missingInvoiceDraftSchema(error)) throw new Error(BOQ_COSTS_UNAVAILABLE);
   if (error) console.error("Invoice draft operation failed", error.code, error.message);
   throw new Error(fallback);
 }
@@ -26,7 +28,16 @@ export const createInvoiceDraft = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
     const boq = await loadBoqRow(supabase, data.boqId);
-    const lines = await loadLines(supabase, boq.id);
+    const { lines, costingAvailable } = await loadLinesWithSchema(supabase, boq.id);
+    assertInvoiceDraftSchema({ boqCostsAvailable: costingAvailable, invoiceStorageMissing: false });
+    const { error: lineSchemaError } = await supabase.from("receivable_lines").select("id").limit(1);
+    if (lineSchemaError && !missingInvoiceDraftSchema(lineSchemaError)) databaseError(lineSchemaError, "Could not check invoice draft availability. Try again.");
+    const { error: sourceSchemaError } = await supabase.from("receivables").select("source_boq_id").limit(1);
+    if (sourceSchemaError && !missingInvoiceDraftSchema(sourceSchemaError)) databaseError(sourceSchemaError, "Could not check invoice draft availability. Try again.");
+    assertInvoiceDraftSchema({
+      boqCostsAvailable: costingAvailable,
+      invoiceStorageMissing: missingInvoiceDraftSchema(lineSchemaError) || missingInvoiceDraftSchema(sourceSchemaError),
+    });
     if (lines.length === 0) throw new Error("This BOQ has no lines to invoice.");
     const summary = summarizeLineCosts(lines);
     if (!summary.complete || summary.total === null) {

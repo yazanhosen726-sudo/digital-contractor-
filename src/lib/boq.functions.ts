@@ -14,10 +14,11 @@ import {
 import { itemQuantity, round, TAKEOFF_BASES, TAKEOFF_UNITS } from "./takeoff";
 import { loadTakeoffSnapshot } from "./takeoff.functions";
 import { missingWorkflowStorage } from "./drawing-workflow";
+import { BOQ_COSTS_UNAVAILABLE, missingBoqCostColumns } from "./boq-schema";
 
 type Supabase = SupabaseClient<Database>;
 
-const lineRow = z.object({
+const baseLineRow = z.object({
   id: z.string().uuid(),
   takeoff_item_id: z.string().uuid().nullable(),
   sort_order: z.number().int(),
@@ -29,10 +30,15 @@ const lineRow = z.object({
   quantity: z.number().nullable(),
   calculated_quantity: z.number().nullable(),
   basis: z.enum(TAKEOFF_BASES),
-  material_unit_rate: z.number().nullable(),
-  labor_unit_rate: z.number().nullable(),
   notes: z.string().nullable(),
 });
+
+const lineRow = baseLineRow.extend({
+  material_unit_rate: z.number().nullable(),
+  labor_unit_rate: z.number().nullable(),
+});
+
+type StoredLineRow = z.infer<typeof baseLineRow> & Partial<Pick<z.infer<typeof lineRow>, "material_unit_rate" | "labor_unit_rate">>;
 
 const boqRow = z.object({
   id: z.string().uuid(),
@@ -47,9 +53,10 @@ const boqRow = z.object({
   created_at: z.string(),
 });
 
-const LINE_COLUMNS = "id, takeoff_item_id, sort_order, item_number, section, category, description, unit, quantity, calculated_quantity, basis, material_unit_rate, labor_unit_rate, notes";
+const BASE_LINE_COLUMNS = "id, takeoff_item_id, sort_order, item_number, section, category, description, unit, quantity, calculated_quantity, basis, notes";
+const COSTED_LINE_COLUMNS = "id, takeoff_item_id, sort_order, item_number, section, category, description, unit, quantity, calculated_quantity, basis, material_unit_rate, labor_unit_rate, notes";
 
-function toLine(row: z.infer<typeof lineRow>): BoqLine {
+function toLine(row: StoredLineRow): BoqLine {
   return {
     id: row.id,
     sortOrder: row.sort_order,
@@ -62,13 +69,13 @@ function toLine(row: z.infer<typeof lineRow>): BoqLine {
     quantity: row.quantity,
     calculatedQuantity: row.calculated_quantity,
     basis: row.basis,
-    materialUnitRate: row.material_unit_rate,
-    laborUnitRate: row.labor_unit_rate,
+    materialUnitRate: row.material_unit_rate ?? null,
+    laborUnitRate: row.labor_unit_rate ?? null,
     notes: row.notes,
   };
 }
 
-function lineValues(line: BoqLineDraft) {
+function lineValues(line: BoqLineDraft, includeCosts: boolean) {
   return {
     takeoff_item_id: line.takeoffItemId,
     sort_order: line.sortOrder,
@@ -80,8 +87,10 @@ function lineValues(line: BoqLineDraft) {
     quantity: line.quantity,
     calculated_quantity: line.calculatedQuantity,
     basis: line.basis,
-    material_unit_rate: line.materialUnitRate,
-    labor_unit_rate: line.laborUnitRate,
+    ...(includeCosts ? {
+      material_unit_rate: line.materialUnitRate,
+      labor_unit_rate: line.laborUnitRate,
+    } : {}),
     notes: line.notes,
   };
 }
@@ -105,15 +114,24 @@ async function requireDraft(supabase: Supabase, boqId: string) {
   return boq;
 }
 
-export async function loadLines(supabase: Supabase, boqId: string): Promise<BoqLine[]> {
-  const { data, error } = await legacyClient(supabase).from("boq_items").select(LINE_COLUMNS).eq("boq_id", boqId).order("sort_order", { ascending: true });
-  if (error) fail(error, "Could not load the BOQ lines. Try again.");
-  return z.array(lineRow).parse(data ?? []).map(toLine);
+export async function loadLinesWithSchema(supabase: Supabase, boqId: string): Promise<{ lines: BoqLine[]; costingAvailable: boolean }> {
+  const costed = await legacyClient(supabase).from("boq_items").select(COSTED_LINE_COLUMNS).eq("boq_id", boqId).order("sort_order", { ascending: true });
+  if (missingBoqCostColumns(costed.error)) {
+    const base = await legacyClient(supabase).from("boq_items").select(BASE_LINE_COLUMNS).eq("boq_id", boqId).order("sort_order", { ascending: true });
+    if (base.error) fail(base.error, "Could not load the BOQ lines. Try again.");
+    return { lines: z.array(baseLineRow).parse(base.data ?? []).map(toLine), costingAvailable: false };
+  }
+  if (costed.error) fail(costed.error, "Could not load the BOQ lines. Try again.");
+  return { lines: z.array(lineRow).parse(costed.data ?? []).map(toLine), costingAvailable: true };
 }
 
-async function insertLines(supabase: Supabase, boqId: string, orgId: string, lines: BoqLineDraft[]) {
+export async function loadLines(supabase: Supabase, boqId: string): Promise<BoqLine[]> {
+  return (await loadLinesWithSchema(supabase, boqId)).lines;
+}
+
+async function insertLines(supabase: Supabase, boqId: string, orgId: string, lines: BoqLineDraft[], includeCosts: boolean) {
   if (lines.length === 0) return;
-  const { error } = await legacyClient(supabase).from("boq_items").insert(lines.map(line => ({ ...lineValues(line), org_id: orgId, boq_id: boqId })));
+  const { error } = await legacyClient(supabase).from("boq_items").insert(lines.map(line => ({ ...lineValues(line, includeCosts), org_id: orgId, boq_id: boqId })));
   if (error) fail(error, "Could not save the BOQ lines. Try again.");
 }
 
@@ -148,9 +166,9 @@ export const loadBoq = createServerFn({ method: "POST" })
   .inputValidator(boqIdInput)
   .handler(async ({ data, context }) => {
     const boq = await loadBoqRow(context.supabase, data.boqId);
-    const lines = await loadLines(context.supabase, data.boqId);
+    const { lines, costingAvailable } = await loadLinesWithSchema(context.supabase, data.boqId);
     const snapshot = await loadTakeoffSnapshot(context.supabase, boq.project_id);
-    return { boq, lines, takeoffItems: snapshot.items, catalog: snapshot.catalog };
+    return { boq, lines, costingAvailable, takeoffItems: snapshot.items, catalog: snapshot.catalog };
   });
 
 export const createBoq = createServerFn({ method: "POST" })
@@ -176,7 +194,7 @@ export const createBoq = createServerFn({ method: "POST" })
     if (error) fail(error, "Could not create the BOQ. Try again.");
 
     try {
-      await insertLines(supabase, created.id, project.org_id, generateBoqLines(items, catalog));
+      await insertLines(supabase, created.id, project.org_id, generateBoqLines(items, catalog), false);
     } catch (lineError) {
       await discardBoq(supabase, created.id);
       throw lineError;
@@ -190,7 +208,7 @@ export const createBoqRevision = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase } = context;
     const source = await loadBoqRow(supabase, data.boqId);
-    const lines = await loadLines(supabase, data.boqId);
+    const { lines, costingAvailable } = await loadLinesWithSchema(supabase, data.boqId);
     const { data: latest, error: latestError } = await legacyClient(supabase).from("boqs").select("revision").eq("series_id", source.series_id).order("revision", { ascending: false }).limit(1).maybeSingle();
     if (latestError) fail(latestError, "Could not create a new revision. Try again.");
     const { data: created, error } = await legacyClient(supabase).from("boqs").insert({
@@ -204,7 +222,7 @@ export const createBoqRevision = createServerFn({ method: "POST" })
     if (error) fail(error, "Could not create a new revision. Try again.");
 
     try {
-      await insertLines(supabase, created.id, source.org_id, lines);
+      await insertLines(supabase, created.id, source.org_id, lines, costingAvailable);
     } catch (lineError) {
       await discardBoq(supabase, created.id);
       throw lineError;
@@ -251,6 +269,13 @@ export const saveBoqLine = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase } = context;
     const boq = await requireDraft(supabase, data.boqId);
+    const hasRateChanges = data.materialUnitRate !== undefined || data.laborUnitRate !== undefined;
+    let lineCount = 0;
+    if (!data.lineId || hasRateChanges) {
+      const loaded = await loadLinesWithSchema(supabase, boq.id);
+      if (hasRateChanges && !loaded.costingAvailable) throw new Error(BOQ_COSTS_UNAVAILABLE);
+      lineCount = loaded.lines.length;
+    }
     const patch = {
       section: data.section,
       item_number: data.itemNumber,
@@ -264,13 +289,12 @@ export const saveBoqLine = createServerFn({ method: "POST" })
     };
 
     if (!data.lineId) {
-      const lines = await loadLines(supabase, boq.id);
       const { data: created, error } = await legacyClient(supabase).from("boq_items").insert({
         ...patch,
         org_id: boq.org_id,
         boq_id: boq.id,
         basis: "manual",
-        sort_order: lines.length,
+        sort_order: lineCount,
       }).select("id").single();
       if (error) fail(error, "Could not add the line. Try again.");
       return { id: created.id };

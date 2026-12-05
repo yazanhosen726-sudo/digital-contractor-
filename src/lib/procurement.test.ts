@@ -25,7 +25,7 @@ function boqLine(overrides: Partial<BoqLine> & Pick<BoqLine, "id">): BoqLine {
   return {
     sortOrder: 0, takeoffItemId: null, itemNumber: "1.1", section: "General",
     category: null, description: "Test", unit: "m", quantity: 10, basis: "calculated",
-    notes: null, calculatedQuantity: 10, ...overrides,
+    notes: null, calculatedQuantity: 10, materialUnitRate: null, laborUnitRate: null, ...overrides,
   };
 }
 

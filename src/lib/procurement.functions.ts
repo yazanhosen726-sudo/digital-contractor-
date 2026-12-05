@@ -171,7 +171,8 @@ async function loadBoqItems(supabase: Supabase, projectId: string) {
     id: row.id, sortOrder: row.sort_order, takeoffItemId: row.takeoff_item_id,
     itemNumber: row.item_number, section: row.section, category: row.category,
     description: row.description, unit: row.unit, quantity: row.quantity,
-    calculatedQuantity: row.calculated_quantity, basis: row.basis, notes: row.notes,
+    calculatedQuantity: row.calculated_quantity, basis: row.basis,
+    materialUnitRate: null, laborUnitRate: null, notes: row.notes,
   }));
 }
 

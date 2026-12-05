@@ -1,4 +1,12 @@
 import { centsToString, multiplyCents, toCents } from "./finance/money";
+import { BOQ_COSTS_UNAVAILABLE } from "./boq-schema";
+
+export function assertInvoiceDraftSchema({ boqCostsAvailable, invoiceStorageMissing }: {
+  boqCostsAvailable: boolean;
+  invoiceStorageMissing: boolean;
+}): void {
+  if (!boqCostsAvailable || invoiceStorageMissing) throw new Error(BOQ_COSTS_UNAVAILABLE);
+}
 
 export type CostLine = {
   quantity: number | null;

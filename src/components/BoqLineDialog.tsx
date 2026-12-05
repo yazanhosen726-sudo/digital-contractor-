@@ -45,7 +45,7 @@ function draftFrom(line: BoqLine | null, defaultSection: string, defaultNumber: 
   };
 }
 
-export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, catalog, canWrite, open, onOpenChange, onChanged }: {
+export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, catalog, canWrite, costingAvailable, open, onOpenChange, onChanged }: {
   boqId: string;
   line: BoqLine | null;
   lineCount: (section: string) => number;
@@ -53,6 +53,7 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
   takeoffItem: TakeoffItem | undefined;
   catalog: CatalogMeasurement[];
   canWrite: boolean;
+  costingAvailable: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onChanged: () => void;
@@ -105,8 +106,7 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
           notes: draft.notes.trim(),
           ...(!calculated && draft.unit !== "" ? { unit: draft.unit } : {}),
           ...(quantityChanged ? { quantity } : {}),
-          materialUnitRate,
-          laborUnitRate,
+          ...(costingAvailable ? { materialUnitRate, laborUnitRate } : {}),
         },
       });
       toast.success(line ? "Line saved." : "Line added.");
@@ -194,13 +194,13 @@ export function BoqLineDialog({ boqId, line, lineCount, sections, takeoffItem, c
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <label className="grid gap-1 text-sm font-medium">Material unit rate
-              <Input inputMode="decimal" value={draft.materialUnitRate} disabled={!canWrite || working} onChange={e => update("materialUnitRate", e.target.value)} placeholder="Not set" />
+              <Input inputMode="decimal" value={draft.materialUnitRate} disabled={!canWrite || !costingAvailable || working} onChange={e => update("materialUnitRate", e.target.value)} placeholder={costingAvailable ? "Not set" : "Unavailable"} />
             </label>
             <label className="grid gap-1 text-sm font-medium">Labour unit rate
-              <Input inputMode="decimal" value={draft.laborUnitRate} disabled={!canWrite || working} onChange={e => update("laborUnitRate", e.target.value)} placeholder="Not set" />
+              <Input inputMode="decimal" value={draft.laborUnitRate} disabled={!canWrite || !costingAvailable || working} onChange={e => update("laborUnitRate", e.target.value)} placeholder={costingAvailable ? "Not set" : "Unavailable"} />
             </label>
           </div>
-          <p className="-mt-2 text-xs text-muted-foreground">Blank rates stay missing. Zero is accepted only when explicitly entered.</p>
+          <p className="-mt-2 text-xs text-muted-foreground">{costingAvailable ? "Blank rates stay missing. Zero is accepted only when explicitly entered." : "Cost-rate editing is unavailable until the database schema is ready."}</p>
           <label className="grid gap-1 text-sm font-medium">Notes (optional)
             <Textarea value={draft.notes} maxLength={1000} disabled={!canWrite || working} onChange={e => update("notes", e.target.value)} />
           </label>

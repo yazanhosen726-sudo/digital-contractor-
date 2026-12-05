@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { calculateLineCost, summarizeLineCosts } from "./invoice-draft";
+import { assertInvoiceDraftSchema, calculateLineCost, summarizeLineCosts } from "./invoice-draft";
+import { BOQ_COSTS_UNAVAILABLE } from "./boq-schema";
 
 describe("BOQ and invoice draft costs", () => {
   it("calculates material, labour and total with deterministic cent rounding", () => {
@@ -26,5 +27,17 @@ describe("BOQ and invoice draft costs", () => {
     ];
     expect(summarizeLineCosts(lines)).toEqual({ missing: 1, complete: false, total: null, totalCents: null });
     expect(summarizeLineCosts([lines[0]!])).toEqual({ missing: 0, complete: true, total: "24.00", totalCents: 2400n });
+  });
+
+  it("blocks invoice creation when BOQ cost columns are missing", () => {
+    expect(() => assertInvoiceDraftSchema({ boqCostsAvailable: false, invoiceStorageMissing: false })).toThrow(BOQ_COSTS_UNAVAILABLE);
+  });
+
+  it("blocks invoice creation before writes when invoice-line storage is missing", () => {
+    expect(() => assertInvoiceDraftSchema({ boqCostsAvailable: true, invoiceStorageMissing: true })).toThrow(BOQ_COSTS_UNAVAILABLE);
+  });
+
+  it("allows invoice creation only when the required schema is available", () => {
+    expect(() => assertInvoiceDraftSchema({ boqCostsAvailable: true, invoiceStorageMissing: false })).not.toThrow();
   });
 });
