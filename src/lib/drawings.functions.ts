@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database, Json } from "@/integrations/supabase/types";
-import { assertDrawingAccess, validatePdf, type PdfInspection } from "./drawings";
+import { assertDrawingAccess, DWG_CONVERSION_MESSAGE, validateDrawing, type PdfInspection } from "./drawings";
 import { MEASUREMENT_VERSION } from "./measurements";
 
 const drawingInput = z.object({ documentId: z.string().uuid(), projectId: z.string().uuid() });
@@ -33,22 +33,23 @@ export const uploadDrawing = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const projectId = z.string().uuid().parse(data.get("projectId"));
     const file = data.get("file");
-    if (!(file instanceof File)) throw new Error("Select a PDF drawing.");
+    if (!(file instanceof File)) throw new Error("Select a PDF, DXF or DWG drawing.");
     const { supabase, userId } = context;
     const { data: project, error: projectError } = await supabase.from("projects").select("id,org_id").eq("id", projectId).single();
     if (projectError || !project) throw new Error("Project is not accessible.");
     const { data: writer, error: roleError } = await supabase.rpc("can_write_org", { _org: project.org_id });
     if (roleError || !writer) throw new Error("You do not have permission to upload drawings.");
-    if (file.size > 20 * 1024 * 1024) throw new Error("PDF files must be no larger than 20 MiB.");
+    if (file.size > 20 * 1024 * 1024) throw new Error("Drawing files must be no larger than 20 MiB.");
     const bytes = new Uint8Array(await file.arrayBuffer());
-    validatePdf(bytes, file.name);
+    const format = validateDrawing(bytes, file.name);
     const hash = await crypto.subtle.digest("SHA-256", bytes);
     const checksum = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
     const id = crypto.randomUUID();
-    const path = `${project.org_id}/${project.id}/${id}.pdf`;
-    const { error: insertError } = await supabase.from("documents").insert({ id, org_id: project.org_id, project_id: project.id, storage_path: path, file_name: file.name.replace(/[\x00-\x1f]/g, "").slice(0, 200), kind: "drawing", mime_type: "application/pdf", size_bytes: bytes.byteLength, uploaded_by: userId, status: "uploaded", extracted_data: { checksum, pipeline: "pdf-inspection-v1", attempts: [] } });
+    const path = `${project.org_id}/${project.id}/${id}.${format}`;
+    const mimeType = { pdf: "application/pdf", dxf: "image/vnd.dxf", dwg: "image/vnd.dwg" }[format];
+    const { error: insertError } = await supabase.from("documents").insert({ id, org_id: project.org_id, project_id: project.id, storage_path: path, file_name: file.name.replace(/[\x00-\x1f]/g, "").slice(0, 200), kind: "drawing", mime_type: mimeType, size_bytes: bytes.byteLength, uploaded_by: userId, status: "uploaded", extracted_data: { checksum, pipeline: `${format}-inspection-v1`, attempts: [] } });
     if (insertError) { console.error("Drawing record insert failed", insertError.code, insertError.message); throw new Error("Could not record the drawing."); }
-    const { error: uploadError } = await supabase.storage.from("documents").upload(path, bytes, { contentType: "application/pdf", upsert: false });
+    const { error: uploadError } = await supabase.storage.from("documents").upload(path, bytes, { contentType: mimeType, upsert: false });
     if (uploadError) {
       await supabase.from("documents").update({ status: "failed", extraction_issues: ["Upload failed. Select the file and upload again."] }).eq("id", id);
       throw new Error("Upload failed. Select the file and upload again.");
@@ -72,19 +73,22 @@ export const inspectDrawing = createServerFn({ method: "POST" })
       const { data: blob, error: downloadError } = await supabase.storage.from("documents").download(document.storage_path);
       if (downloadError || !blob) throw new Error("Source file is unavailable. Upload it again.");
       const bytes = new Uint8Array(await blob.arrayBuffer());
-      validatePdf(bytes, document.file_name);
+      const format = validateDrawing(bytes, document.file_name);
+      if (format === "dwg") throw new Error(DWG_CONVERSION_MESSAGE);
       const hash = await crypto.subtle.digest("SHA-256", bytes);
       const checksum = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
       if (checksum !== previous["checksum"]) throw new Error("Source checksum changed. Upload a new revision instead.");
-      const { inspectPdf } = await import("./pdf-inspection.server");
-      const inspection = await inspectPdf(bytes);
+      const inspection = format === "dxf"
+        ? (await import("./dxf-inspection.server")).inspectDxf(bytes)
+        : await (await import("./pdf-inspection.server")).inspectPdf(bytes);
       const { extractDrawing } = await import("./drawing-ocr.server");
       const measurements = await extractDrawing(bytes, document.file_name, inspection, checksum);
-      const { error } = await supabase.from("documents").update({ status: "needs_review", extraction_model: measurements.ocr?.model ? `unpdf-1.4.0+${measurements.ocr.model}` : "unpdf-1.4.0", extracted_data: { ...previous, inspection: inspection as unknown as Json, measurements: measurements as unknown as Json, attempts: [...attempts, { startedAt: now, finishedAt: new Date().toISOString(), status: "needs_review" }] }, extraction_issues: inspection.warnings }).eq("id", document.id);
+      const extractionModel = format === "dxf" ? "dxf-parser-1.1.2" : measurements.ocr?.model ? `unpdf-1.4.0+${measurements.ocr.model}` : "unpdf-1.4.0";
+      const { error } = await supabase.from("documents").update({ status: "needs_review", extraction_model: extractionModel, extracted_data: { ...previous, inspection: inspection as unknown as Json, measurements: measurements as unknown as Json, attempts: [...attempts, { startedAt: now, finishedAt: new Date().toISOString(), status: "needs_review" }] }, extraction_issues: inspection.warnings }).eq("id", document.id);
       if (error) throw new Error("Could not save inspection. Retry inspection.");
       return { id: document.id, status: "needs_review" };
     } catch (error) {
-      const message = error instanceof Error && /^(PDF |Source |Inspection |Could not)/.test(error.message) ? error.message : "PDF inspection failed. The file may be encrypted, corrupt or unsupported. Upload an unlocked PDF or retry.";
+      const message = error instanceof Error && /^(PDF |DXF |DWG |Source |Inspection |Could not)/.test(error.message) ? error.message : "Drawing inspection failed. The file may be corrupt or unsupported. Upload a valid PDF or ASCII DXF, or retry.";
       const { error: saveError } = await supabase.from("documents").update({ status: "failed", extraction_issues: [message], extracted_data: { ...previous, attempts: [...attempts, { startedAt: now, finishedAt: new Date().toISOString(), status: "failed", error: message }] } }).eq("id", document.id);
       if (saveError) throw new Error("Inspection failed and its status could not be saved. Refresh and retry after two minutes.");
       return { id: document.id, status: "failed" };
@@ -105,7 +109,8 @@ export const extractDrawingMeasurements = createServerFn({ method: "POST" })
     const { data: blob, error: downloadError } = await supabase.storage.from("documents").download(document.storage_path);
     if (downloadError || !blob) throw new Error("Source file is unavailable. Upload it again.");
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    validatePdf(bytes, document.file_name);
+    const format = validateDrawing(bytes, document.file_name);
+    if (format === "dwg") throw new Error(DWG_CONVERSION_MESSAGE);
     const { extractDrawing } = await import("./drawing-ocr.server");
     const measurements = await extractDrawing(bytes, document.file_name, inspection as unknown as PdfInspection, checksum);
     const { error } = await supabase.from("documents").update({ extracted_data: { ...previous, measurements: measurements as unknown as Json } }).eq("id", document.id);

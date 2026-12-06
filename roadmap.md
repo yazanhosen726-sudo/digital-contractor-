@@ -1,4 +1,5 @@
 # Contractor foundation
+- [ ] Current focused milestone: native DXF upload, geometry/dimension inspection and review integration; DWG upload with honest DXF-conversion guidance; preserve PDF/images, Takeoff, BOQ and invoices; no SQL, paid AI or external conversion.
 - [x] Current compatibility repair: pre-0006 BOQ fallback preserves quantities/source links; only cost rates/totals and invoice drafts are blocked when required objects are absent. Sixty-one focused tests, TypeScript and automatic production build passed; an existing saved BOQ reopened read-only with measurement-linked lines. No database changes.
 - [x] Drawing partial repair: confirmed absent review/takeoff/BOQ storage; clear unavailable states replace missing-relation loading errors while permission/query errors remain visible. Signed-in image-only PDF upload and refresh passed; 64 tests and automatic production validation passed. No database changes.
 - [ ] Scanned dimension OCR: blocked on approval for existing Lovable AI usage charges or a new OCR dependency. No OCR engine is installed; no scanned dimension extraction or successful OCR is claimed.

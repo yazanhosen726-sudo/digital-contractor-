@@ -30,7 +30,7 @@ export function DrawingMeasurements({ extraction, events, canExtract, canWrite, 
       <details>
         <summary className="cursor-pointer text-muted-foreground">Extraction notes</summary>
         <div className="mt-3 space-y-3">
-          <p className="text-muted-foreground">Candidates are unverified text readings until a team member approves them.</p>
+          <p className="text-muted-foreground">Candidates are unverified extracted readings until a team member approves them.</p>
           {extraction.warnings.length > 0 && <ul className="list-disc space-y-1 pl-5 text-muted-foreground">{extraction.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
           {extraction.pages.map(page => <div key={page.page}><h3 className="font-medium">Page {page.page} · {page.contentType.replace(/_/g, " ")}</h3>{page.scaleEvidence.length > 0 && <p className="mt-1">Scale notes: {page.scaleEvidence.map(s => s.text).join(" · ")}</p>}{page.unitEvidence.length > 0 && <p className="mt-1">Unit notes: {page.unitEvidence.map(s => s.text).join(" · ")}</p>}</div>)}
         </div>

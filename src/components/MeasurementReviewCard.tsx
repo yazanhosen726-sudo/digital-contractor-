@@ -63,7 +63,7 @@ export function MeasurementReviewCard({ reviewed, fileName, currentUserId, canWr
       </div>
       <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2">
         <div><dt className="text-muted-foreground">Source drawing</dt><dd className="break-all">{fileName} · page {candidate.page}</dd></div>
-        <div><dt className="text-muted-foreground">Location on page</dt><dd className="tabular-nums">{location.coordinateSystem === "PDF page space" ? `x ${Math.round(location.x)}, y ${Math.round(location.y)} PDF points` : `${location.description || "Not located"} (scanned page, read by text recognition)`}</dd></div>
+        <div><dt className="text-muted-foreground">Source location</dt><dd className="tabular-nums">{location.coordinateSystem === "PDF page space" ? `x ${Math.round(location.x)}, y ${Math.round(location.y)} PDF points` : location.coordinateSystem === "DXF model space" ? `x ${location.x}, y ${location.y} DXF model space${location.description ? ` · ${location.description}` : ""}` : `${location.description || "Not located"} (scanned page, read by text recognition)`}</dd></div>
       </dl>
       <div className="mt-3 text-sm">
         <p className="text-muted-foreground">Exact source text</p>

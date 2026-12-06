@@ -6,12 +6,13 @@ import { Download, Upload, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { uploadDrawing, inspectDrawing, extractDrawingMeasurements } from "@/lib/drawings.functions";
-import { MAX_PDF_BYTES, type PdfInspection } from "@/lib/drawings";
+import { MAX_DRAWING_BYTES, type PdfInspection } from "@/lib/drawings";
 import { MEASUREMENT_VERSION, type MeasurementExtraction } from "@/lib/measurements";
 import type { ReviewEvent } from "@/lib/measurement-review";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { DrawingMeasurements } from "@/components/DrawingMeasurements";
+import { DxfDrawingPreview } from "@/components/DxfDrawingPreview";
 import { missingWorkflowStorage, SCANNED_PDF_PENDING } from "@/lib/drawing-workflow";
 
 export function ProjectDrawings({ projectId, orgId, canWrite }: { projectId: string; orgId: string; canWrite: boolean }) {
@@ -62,7 +63,7 @@ export function ProjectDrawings({ projectId, orgId, canWrite }: { projectId: str
   }
   async function selectFile(file: File | undefined) {
     if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".pdf") || file.size > MAX_PDF_BYTES) { toast.error("Select a PDF no larger than 20 MiB."); return; }
+    if (!/\.(pdf|dxf|dwg)$/i.test(file.name) || file.size > MAX_DRAWING_BYTES) { toast.error("Select a PDF, DXF or DWG no larger than 20 MiB."); return; }
     setBusy("upload");
     try {
       const form = new FormData(); form.set("projectId", projectId); form.set("file", file);
@@ -81,7 +82,7 @@ export function ProjectDrawings({ projectId, orgId, canWrite }: { projectId: str
     <section className="mt-8 border-t pt-6" aria-label="Project drawings">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-xl font-semibold">Drawings</h2>
-        {canWrite && <><input ref={input} type="file" accept="application/pdf,.pdf" className="hidden" aria-label="PDF drawing" onChange={e => void selectFile(e.target.files?.[0])} /><Button disabled={busy !== null} onClick={() => input.current?.click()}><Upload className="mr-2 size-4" />{busy === "upload" ? "Uploading…" : "Upload PDF"}</Button></>}
+        {canWrite && <><input ref={input} type="file" accept="application/pdf,image/vnd.dxf,image/vnd.dwg,.pdf,.dxf,.dwg" className="hidden" aria-label="Drawing file" onChange={e => void selectFile(e.target.files?.[0])} /><Button disabled={busy !== null} onClick={() => input.current?.click()}><Upload className="mr-2 size-4" />{busy === "upload" ? "Uploading…" : "Upload drawing"}</Button></>}
       </div>
       {isPending && <p className="mt-4 text-sm text-muted-foreground">Loading drawings…</p>}
       {error && <p role="alert" className="mt-4 text-sm text-destructive">Could not load drawings: {error.message}</p>}
@@ -95,16 +96,18 @@ export function ProjectDrawings({ projectId, orgId, canWrite }: { projectId: str
           const storedMeasurements = metadata["measurements"] as unknown as MeasurementExtraction | undefined;
           const measurements = storedMeasurements?.version === MEASUREMENT_VERSION ? storedMeasurements : null;
           const issues = Array.isArray(drawing.extraction_issues) ? drawing.extraction_issues.filter((i): i is string => typeof i === "string") : [];
-          const status = busy === drawing.id ? "Inspecting…" : ({ uploaded: "Uploaded", extracting: "Inspecting / interrupted", needs_review: "Inspected · unverified", verified: "Reviewed", failed: "Failed" })[drawing.status];
+          const isDwg = drawing.file_name.toLowerCase().endsWith(".dwg");
+          const status = isDwg && drawing.status === "failed" ? "DXF conversion required" : busy === drawing.id ? "Inspecting…" : ({ uploaded: "Uploaded", extracting: "Inspecting / interrupted", needs_review: "Inspected · unverified", verified: "Reviewed", failed: "Failed" })[drawing.status];
           return <li key={drawing.id} className="py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="min-w-0"><p className="break-all font-medium">{drawing.file_name}</p><p className="text-xs text-muted-foreground">{new Date(drawing.created_at).toLocaleString()} · {((drawing.size_bytes ?? 0) / 1024).toFixed(0)} KiB</p></div>
-              <div className="flex flex-wrap items-center gap-2"><Badge variant={drawing.status === "failed" ? "destructive" : "secondary"}>{status}</Badge><Button variant="ghost" size="icon" title="Download original PDF" aria-label={`Download ${drawing.file_name}`} onClick={() => void download(drawing.storage_path, drawing.file_name)}><Download className="size-4" /></Button>{canWrite && !inspection && <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void runInspection(drawing.id)}><RefreshCw className="mr-2 size-4" />{drawing.status === "uploaded" ? "Inspect" : "Retry inspection"}</Button>}</div>
+              <div className="flex flex-wrap items-center gap-2"><Badge variant={drawing.status === "failed" ? "destructive" : "secondary"}>{status}</Badge><Button variant="ghost" size="icon" title="Download original drawing" aria-label={`Download ${drawing.file_name}`} onClick={() => void download(drawing.storage_path, drawing.file_name)}><Download className="size-4" /></Button>{canWrite && !inspection && !isDwg && <Button variant="outline" size="sm" disabled={busy !== null} onClick={() => void runInspection(drawing.id)}><RefreshCw className="mr-2 size-4" />{drawing.status === "uploaded" ? "Inspect" : "Retry inspection"}</Button>}</div>
             </div>
             {issues.length > 0 && <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-muted-foreground">{issues.map(issue => <li key={issue}>{issue}</li>)}</ul>}
             {inspection?.pages.some(page => page.imageOperators > 0 && !page.textItems.some(item => item.text.trim())) && <p className="mt-3 text-sm text-muted-foreground">{SCANNED_PDF_PENDING}</p>}
             <DrawingMeasurements extraction={measurements} events={reviewEvents.filter((event: ReviewEvent) => event.document_id === drawing.id)} canExtract={canWrite && inspection !== undefined} canWrite={canWrite && reviewData?.available === true && !reviewError} busy={busy !== null || measuring} projectId={projectId} documentId={drawing.id} fileName={drawing.file_name} currentUserId={currentUserId} onExtract={() => void runMeasurements(drawing.id)} onChanged={() => { void qc.invalidateQueries({ queryKey: eventsKey }); void qc.invalidateQueries({ queryKey: ["takeoff", orgId, projectId] }); }} />
-            {inspection && <details className="mt-3 text-sm"><summary className="cursor-pointer font-medium">PDF evidence · {inspection.pageCount} pages</summary><div className="mt-3 space-y-4">{inspection.pages.map(page => <div key={page.page}><h3 className="font-medium">Page {page.page}</h3><p className="text-muted-foreground">Text: {page.textItems.some(t => t.text.trim()) ? "extractable" : "none found"} · Vector operators: {page.vectorOperators} · Image operators: {page.imageOperators}</p>{page.annotationCandidates.length > 0 && <p className="mt-1">Unverified annotation candidates: {page.annotationCandidates.join(" · ")}</p>}<pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/30 p-3 font-mono text-xs">{page.textItems.map(i => i.text).join(" ") || "No extractable text."}</pre></div>)}<p className="break-all text-xs text-muted-foreground">SHA-256: {String(metadata["checksum"] ?? "Unavailable")}</p></div></details>}
+            {inspection?.format === "dxf" && inspection.cad && <details className="mt-3 text-sm"><summary className="cursor-pointer font-medium">DXF geometry · {inspection.cad.entities.length} entities · {inspection.cad.dimensions.length} dimensions</summary><div className="mt-3 space-y-3"><p className="text-muted-foreground">Declared units: {inspection.cad.units ?? "not available"} · Layers: {inspection.cad.layers.join(", ") || "none"}</p><DxfDrawingPreview cad={inspection.cad} />{inspection.pages[0]?.annotationCandidates.length ? <p>Written annotation candidates: {inspection.pages[0].annotationCandidates.join(" · ")}</p> : null}<p className="break-all text-xs text-muted-foreground">SHA-256: {String(metadata["checksum"] ?? "Unavailable")}</p></div></details>}
+            {inspection && inspection.format !== "dxf" && <details className="mt-3 text-sm"><summary className="cursor-pointer font-medium">PDF evidence · {inspection.pageCount} pages</summary><div className="mt-3 space-y-4">{inspection.pages.map(page => <div key={page.page}><h3 className="font-medium">Page {page.page}</h3><p className="text-muted-foreground">Text: {page.textItems.some(t => t.text.trim()) ? "extractable" : "none found"} · Vector operators: {page.vectorOperators} · Image operators: {page.imageOperators}</p>{page.annotationCandidates.length > 0 && <p className="mt-1">Unverified annotation candidates: {page.annotationCandidates.join(" · ")}</p>}<pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/30 p-3 font-mono text-xs">{page.textItems.map(i => i.text).join(" ") || "No extractable text."}</pre></div>)}<p className="break-all text-xs text-muted-foreground">SHA-256: {String(metadata["checksum"] ?? "Unavailable")}</p></div></details>}
           </li>;
         })}
       </ul>

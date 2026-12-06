@@ -6,10 +6,10 @@ export type MeasurementStatus = "completed" | "partially_completed" | "requires_
 export const measurementStatusLabels: Record<MeasurementStatus, string> = {
   completed: "Completed", partially_completed: "Partially completed", requires_verification: "Requires verification", failed: "Failed",
 };
-type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" | "Not located (text recognition)"; description?: string } };
+type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" | "DXF model space" | "Not located (text recognition)"; description?: string } };
 export type MeasurementCandidate = Source & {
   id: string; value: number; unit: (typeof REVIEW_UNITS)[number] | null;
-  method: "explicit_text_annotation" | "labeled_unitless_annotation" | "ocr_text_recognition";
+  method: "explicit_text_annotation" | "labeled_unitless_annotation" | "ocr_text_recognition" | "dxf_dimension_entity";
   confidence: "medium" | "low"; confidenceBasis: string;
   verification: "required"; verificationReasons: string[];
 };
@@ -47,12 +47,12 @@ function groups(items: TextEvidence[]): { text: string; indexes: number[] }[] {
   });
   return result;
 }
-function source(page: number, text: string, indexes: number[], items: TextEvidence[]): Source {
+function source(page: number, text: string, indexes: number[], items: TextEvidence[], coordinateSystem: Source["location"]["coordinateSystem"] = "PDF page space"): Source {
   const selected = indexes.flatMap(i => items[i] ? [items[i]] : []);
   const x = Math.min(...selected.map(i => i.x)); const y = Math.min(...selected.map(i => i.y));
   return { page, text, textItemIndexes: indexes, location: { x, y,
     width: Math.max(...selected.map(i => i.x + Math.abs(i.width))) - x,
-    height: Math.max(...selected.map(i => i.y + Math.abs(i.height))) - y, coordinateSystem: "PDF page space" } };
+    height: Math.max(...selected.map(i => i.y + Math.abs(i.height))) - y, coordinateSystem } };
 }
 export function extractMeasurements(inspection: PdfInspection, sourceChecksum: string): MeasurementExtraction {
   const candidates: MeasurementCandidate[] = []; let capped = false;
@@ -63,7 +63,7 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
       contentType: page.imageOperators > 0 ? (hasText || page.vectorOperators > 0 ? "mixed" : "image_based") : (hasText || page.vectorOperators > 0 ? "text_or_vector" : "empty"),
       vectorOperators: page.vectorOperators, imageOperators: page.imageOperators, scaleEvidence: [], unitEvidence: [] };
     for (const group of groups(page.textItems)) {
-      const evidence = (text: string) => source(page.page, text, group.indexes, page.textItems);
+      const evidence = (text: string) => source(page.page, text, group.indexes, page.textItems, inspection.format === "dxf" ? "DXF model space" : "PDF page space");
       for (const match of group.text.matchAll(/\bscale\s*[:=]?\s*(?:\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?|[^\n]{0,45}?["″]\s*=\s*[^\n]{1,20}?['′])|\bnot\s+to\s+scale\b|\bN\.?T\.?S\.?\b/gi)) result.scaleEvidence.push(evidence(match[0]));
       for (const match of group.text.matchAll(/\b(?:all\s+)?(?:dimensions|units|measurements)\s*(?:are\s*)?(?:in|[:=])\s*(?:millimet(?:er|re)s?|centimet(?:er|re)s?|met(?:er|re)s?|millimeters|mm|cm|m|feet|ft|inches|in)\b/gi)) result.unitEvidence.push(evidence(match[0]));
       const occupied: { start: number; end: number }[] = [];
@@ -94,13 +94,37 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
     }
     pages.push(result);
   }
-  const unsupported = pages.some(p => p.imageOperators > 0 || (p.vectorOperators > 0 && !inspection.pages.find(i => i.page === p.page)?.textItems.some(i => i.text.trim())));
-  const warnings = ["All candidates are unverified; no geometry-derived construction lengths were calculated.", "Locations bound contributing text items in PDF page space, not construction coordinates; rotated text needs visual review.",
+  if (inspection.format === "dxf" && inspection.cad) {
+    for (const dimension of inspection.cad.dimensions) {
+      const explicitText = dimension.text.trim();
+      if ((explicitText && explicitText !== "<>") || dimension.value === null) continue;
+      if (candidates.length >= MAX_CANDIDATES) { capped = true; break; }
+      const unit = inspection.cad.units;
+      candidates.push({
+        id: `p1-dxf-d${candidates.length + 1}`, page: 1,
+        text: `DXF DIMENSION ${dimension.id}: ${dimension.value}${unit ? ` ${unit}` : " drawing units"}`,
+        textItemIndexes: [], location: { x: dimension.location.x, y: dimension.location.y, width: 0, height: 0, coordinateSystem: "DXF model space", description: `Layer ${dimension.layer}` },
+        value: dimension.value, unit, method: "dxf_dimension_entity", confidence: "low",
+        confidenceBasis: "Read from the DXF DIMENSION actualMeasurement field; drawing-unit interpretation and element association require review.",
+        verification: "required", verificationReasons: ["Confirm the dimension against the associated DXF geometry.", ...(unit ? ["Confirm the DXF $INSUNITS declaration before approval."] : ["Measurement unit is missing; choose it during review."])],
+      });
+    }
+  }
+  const unsupported = inspection.format === "dxf"
+    ? (inspection.cad?.entities.length ?? 0) > 0 && candidates.length === 0
+    : pages.some(p => p.imageOperators > 0 || (p.vectorOperators > 0 && !inspection.pages.find(i => i.page === p.page)?.textItems.some(i => i.text.trim())));
+  const warnings = inspection.format === "dxf" ? [
+    "All DXF candidates are unverified. Text annotations and DIMENSION actualMeasurement values must be checked against the drawing.",
+    "DXF locations are model-space coordinates. Line length, closed-shape area and scale are not inferred automatically.",
+    ...(inspection.cad?.truncated ? ["DXF extraction reached its limits; results are partial."] : []),
+    ...(capped ? ["Candidate limit reached; only the first 2000 candidates were retained."] : []),
+    ...(!candidates.length ? ["No supported written dimensions or DIMENSION values found. Geometry alone was not converted into a measurement."] : []),
+  ] : ["All candidates are unverified; no geometry-derived construction lengths were calculated.", "Locations bound contributing text items in PDF page space, not construction coordinates; rotated text needs visual review.",
     ...(unsupported ? ["Image content or geometry without text remains unmeasured. OCR and geometric measurement are not included."] : []),
     ...(capped ? ["Candidate limit reached; only the first 2000 candidates were retained."] : []),
     ...(!candidates.length ? ["No supported written measurements found. This does not establish that the drawing has no dimensions."] : [])];
   return { version: MEASUREMENT_VERSION, extractedAt: new Date().toISOString(), sourceChecksum,
-    status: candidates.length ? (unsupported || capped ? "partially_completed" : "requires_verification") : (unsupported ? "requires_verification" : "completed"), candidates, pages, warnings };
+    status: candidates.length ? (unsupported || capped || inspection.cad?.truncated ? "partially_completed" : "requires_verification") : (unsupported ? "requires_verification" : "completed"), candidates, pages, warnings };
 }
 const LENGTH_UNITS = new Set<string>(REVIEW_UNITS);
 /** Adds text-recognition readings from image-based pages as unverified, low-confidence candidates. */
