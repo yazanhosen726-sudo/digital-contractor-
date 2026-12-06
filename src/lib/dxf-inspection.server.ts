@@ -4,6 +4,7 @@ import { annotationCandidates, type CadDimension, type CadEntity, type CadInspec
 const MAX_GEOMETRY_ENTITIES = 5000;
 const MAX_GEOMETRY_POINTS = 50_000;
 const MAX_TEXT_ITEMS = 2000;
+const MAX_DIMENSIONS = 2000;
 const INSUNITS: Record<number, CadInspection["units"]> = { 1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m" };
 const UNIT_LABELS: Record<number, string> = { 1: "inches", 2: "feet", 4: "millimeters", 5: "centimeters", 6: "meters" };
 
@@ -60,6 +61,7 @@ export function inspectDxf(bytes: Uint8Array): PdfInspection {
     }
 
     if (entity.type === "DIMENSION") {
+      if (dimensions.length >= MAX_DIMENSIONS) { truncated = true; continue; }
       const location = point(entity.middleOfText) ?? point(entity.anchorPoint) ?? { x: 0, y: 0 };
       const value = typeof entity.actualMeasurement === "number" && Number.isFinite(entity.actualMeasurement) && entity.actualMeasurement > 0 ? entity.actualMeasurement : null;
       const text = cleanText(entity.text);
@@ -84,10 +86,10 @@ export function inspectDxf(bytes: Uint8Array): PdfInspection {
   }
 
   const allPoints = [...entities.flatMap(entity => entity.points), ...dimensions.map(dimension => dimension.location)];
-  const bounds = allPoints.length ? {
-    minX: Math.min(...allPoints.map(item => item.x)), minY: Math.min(...allPoints.map(item => item.y)),
-    maxX: Math.max(...allPoints.map(item => item.x)), maxY: Math.max(...allPoints.map(item => item.y)),
-  } : null;
+  const bounds = allPoints.length ? allPoints.reduce((result, item) => ({
+    minX: Math.min(result.minX, item.x), minY: Math.min(result.minY, item.y),
+    maxX: Math.max(result.maxX, item.x), maxY: Math.max(result.maxY, item.y),
+  }), { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity }) : null;
   const layers = [...new Set([...Object.keys(parsed.tables?.layer?.layers ?? {}), ...sourceEntities.map(entity => entity.layer || "0")])].sort();
   const cad: CadInspection = { units, unitCode, layers, entities, dimensions, unsupportedEntityTypes: [...unsupported].sort(), bounds, truncated };
   const warnings = [
