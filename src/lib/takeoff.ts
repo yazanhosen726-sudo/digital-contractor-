@@ -73,25 +73,26 @@ export function resolveSources(sources: SourceRef[], catalog: CatalogMeasurement
 type LinearUnit = "mm" | "cm" | "m" | "ft" | "in";
 const METRES_PER_UNIT: Record<LinearUnit, number> = { mm: 0.001, cm: 0.01, m: 1, ft: 0.3048, in: 0.0254 };
 
-function unitDimension(unit: TakeoffUnit): 0 | 1 | 2 | 3 {
+function unitDimension(unit: TakeoffUnit | ReviewUnit): 0 | 1 | 2 | 3 {
   if (unit === "ea") return 0;
   if (unit.endsWith("3")) return 3;
   if (unit.endsWith("2")) return 2;
   return 1;
 }
 
-function linearUnit(unit: TakeoffUnit): LinearUnit {
+function linearUnit(unit: TakeoffUnit | ReviewUnit): LinearUnit {
   return unit.replace(/[23]$/, "") as LinearUnit;
 }
 
-function convertLength(value: number, from: ReviewUnit, to: LinearUnit): number {
-  return value * METRES_PER_UNIT[from] / METRES_PER_UNIT[to];
+function convertMeasurement(value: number, from: ReviewUnit, to: TakeoffUnit | LinearUnit): number {
+  const dimension = unitDimension(from);
+  if (dimension !== unitDimension(to)) throw new Error(`These measurements cannot be converted to ${to}.`);
+  const factor = METRES_PER_UNIT[linearUnit(from)] / METRES_PER_UNIT[linearUnit(to)];
+  return value * factor ** dimension;
 }
 
 function convertedValues(measurements: CatalogMeasurement[], target: TakeoffUnit): number[] {
-  if (unitDimension(target) !== 1) throw new Error(`These measurements cannot be converted to ${target}.`);
-  const unit = linearUnit(target);
-  return measurements.map(measurement => convertLength(measurement.value, measurement.unit, unit));
+  return measurements.map(measurement => convertMeasurement(measurement.value, measurement.unit, target));
 }
 
 function requireUnit(actual: string, expected: TakeoffUnit) {
@@ -129,14 +130,16 @@ export function calculateQuantity(
     case "area": {
       requireIndependent(measurements, 2, "An area");
       if (unitDimension(spec.unit) !== 2) throw new Error("Area measurements require an area unit.");
+      if (measurements.some(measurement => unitDimension(measurement.unit) !== 1)) throw new Error("Area measurements require two linear measurements.");
       const unit = linearUnit(spec.unit);
-      return round(measurements.reduce((total, measurement) => total * convertLength(measurement.value, measurement.unit, unit), 1));
+      return round(measurements.reduce((total, measurement) => total * convertMeasurement(measurement.value, measurement.unit, unit), 1));
     }
     case "volume": {
       requireIndependent(measurements, 3, "A volume");
       if (unitDimension(spec.unit) !== 3) throw new Error("Volume measurements require a volume unit.");
+      if (measurements.some(measurement => unitDimension(measurement.unit) !== 1)) throw new Error("Volume measurements require three linear measurements.");
       const unit = linearUnit(spec.unit);
-      return round(measurements.reduce((total, measurement) => total * convertLength(measurement.value, measurement.unit, unit), 1));
+      return round(measurements.reduce((total, measurement) => total * convertMeasurement(measurement.value, measurement.unit, unit), 1));
     }
   }
 }

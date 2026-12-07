@@ -38,7 +38,7 @@ export function ProjectDrawings({ projectId, orgId, canWrite }: { projectId: str
     queryKey: eventsKey,
     enabled: drawings.length > 0,
     queryFn: async () => {
-      const { data, error } = await legacyClient(supabase).from("measurement_review_events").select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at").eq("org_id", orgId).in("document_id", drawings.map(drawing => drawing.id)).order("created_at", { ascending: true });
+      const { data, error } = await legacyClient(supabase).from("measurement_review_events").select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at, note").eq("org_id", orgId).in("document_id", drawings.map(drawing => drawing.id)).order("created_at", { ascending: true });
       if (missingWorkflowStorage(error)) return { events: [] as ReviewEvent[], available: false };
       if (error) throw error;
       return { events: data, available: true };

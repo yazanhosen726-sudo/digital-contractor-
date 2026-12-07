@@ -1,4 +1,11 @@
-import { REVIEW_UNITS, type MeasurementCandidate, type MeasurementExtraction } from "./measurements";
+import {
+  MEASUREMENT_TYPES,
+  REVIEW_UNITS,
+  reviewUnitsForCandidate,
+  type MeasurementCandidate,
+  type MeasurementExtraction,
+  type MeasurementType,
+} from "./measurements";
 
 export type ReviewUnit = (typeof REVIEW_UNITS)[number];
 export type ReviewState = "pending" | "approved" | "rejected";
@@ -14,14 +21,15 @@ export type ReviewEvent = {
   corrected_unit: string | null;
   actor_id: string;
   created_at: string;
+  note?: string | null;
 };
 
 export type ReviewedCandidate = { candidate: MeasurementCandidate; state: ReviewState; latest: ReviewEvent | null };
-
 export type ReviewTotals = { total: number; approved: number; pending: number; rejected: number };
-
 export type ApprovedMeasurement = { candidateId: string; page: number; text: string; value: number; unit: ReviewUnit };
+export type ReviewMetadata = { value?: number; unit?: ReviewUnit; measurementType?: MeasurementType };
 
+const REVIEW_METADATA_PREFIX = "dc-review:";
 const TRANSITIONS: Record<ReviewAction, { from: ReviewState[]; event: ReviewEventAction; refusal: string }> = {
   approve: { from: ["pending"], event: "approved", refusal: "Reopen this measurement before changing its decision." },
   reject: { from: ["pending"], event: "rejected", refusal: "Reopen this measurement before changing its decision." },
@@ -30,6 +38,35 @@ const TRANSITIONS: Record<ReviewAction, { from: ReviewState[]; event: ReviewEven
 
 export function isReviewUnit(value: string | null): value is ReviewUnit {
   return REVIEW_UNITS.some(unit => unit === value);
+}
+
+function withoutMetadata(note: string | undefined) {
+  const trimmed = note?.trim() ?? "";
+  return trimmed.startsWith(REVIEW_METADATA_PREFIX) ? "" : trimmed;
+}
+
+/** Area/type corrections use the existing note field because legacy corrected_unit accepts lengths only. */
+export function encodeReviewNote(note: string | undefined, metadata: ReviewMetadata): string | null {
+  const cleanNote = withoutMetadata(note);
+  if (!metadata.value && !metadata.unit && !metadata.measurementType) return cleanNote || null;
+  const encoded = `${REVIEW_METADATA_PREFIX}${JSON.stringify(metadata)}`;
+  return `${encoded}${cleanNote ? `\n${cleanNote}` : ""}`.slice(0, 500);
+}
+
+function reviewMetadata(event: ReviewEvent | null): ReviewMetadata {
+  if (!event?.note?.startsWith(REVIEW_METADATA_PREFIX)) return {};
+  try {
+    const parsed: unknown = JSON.parse(event.note.slice(REVIEW_METADATA_PREFIX.length).split("\n", 1)[0] ?? "");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const value = parsed as Record<string, unknown>;
+    const result: ReviewMetadata = {};
+    if (typeof value["value"] === "number" && Number.isFinite(value["value"]) && value["value"] > 0 && value["value"] < 1_000_000_000) result.value = value["value"];
+    if (typeof value["unit"] === "string" && isReviewUnit(value["unit"])) result.unit = value["unit"];
+    if (typeof value["measurementType"] === "string" && MEASUREMENT_TYPES.some(type => type === value["measurementType"])) result.measurementType = value["measurementType"] as MeasurementType;
+    return result;
+  } catch {
+    return {};
+  }
 }
 
 export function stateOf(latest: ReviewEvent | null): ReviewState {
@@ -62,7 +99,16 @@ export function effectiveMeasurement(candidate: MeasurementCandidate, latest: Re
   if (latest?.action === "approved" && latest.corrected_value !== null && isReviewUnit(latest.corrected_unit)) {
     return { value: latest.corrected_value, unit: latest.corrected_unit };
   }
+  const metadata = latest?.action === "approved" ? reviewMetadata(latest) : {};
+  if (metadata.value !== undefined && metadata.unit && reviewUnitsForCandidate(candidate).some(unit => unit === metadata.unit)) {
+    return { value: metadata.value, unit: metadata.unit };
+  }
   return { value: candidate.value, unit: isReviewUnit(candidate.unit) ? candidate.unit : null };
+}
+
+export function effectiveMeasurementType(candidate: MeasurementCandidate, latest: ReviewEvent | null): MeasurementType {
+  const metadata = latest?.action === "approved" ? reviewMetadata(latest) : {};
+  return metadata.measurementType ?? candidate.suggestedType ?? (candidate.method === "dxf_polygon_area" ? "area" : "length");
 }
 
 export function reviewTotals(reviewed: ReviewedCandidate[]): ReviewTotals {

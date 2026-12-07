@@ -6,7 +6,7 @@ export type DrawingFormat = "pdf" | "dxf" | "dwg";
 export type TextEvidence = { text: string; x: number; y: number; width: number; height: number };
 export type PageInspection = { page: number; textItems: TextEvidence[]; vectorOperators: number; imageOperators: number; annotationCandidates: string[] };
 export type CadPoint = { x: number; y: number };
-export type CadEntity = { id: string; type: "LINE" | "LWPOLYLINE" | "POLYLINE"; layer: string; points: CadPoint[]; closed: boolean };
+export type CadEntity = { id: string; type: "LINE" | "LWPOLYLINE" | "POLYLINE"; layer: string; points: CadPoint[]; closed: boolean; curved: boolean };
 export type CadDimension = { id: string; layer: string; text: string; value: number | null; location: CadPoint };
 export type CadInspection = {
   units: "mm" | "cm" | "m" | "ft" | "in" | null;

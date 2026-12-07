@@ -49,7 +49,7 @@ async function loadApprovedCatalog(supabase: SupabaseClient<Database>, projectId
   const { data: documents, error: documentError } = await supabase.from("documents").select("id, file_name, extracted_data").eq("project_id", projectId).eq("kind", "drawing");
   if (documentError) throw new Error("Could not load the project drawings. Try again.");
   const drawings = z.array(documentRow).parse(documents ?? []);
-  const { data: events, error: eventError } = drawings.length === 0 ? { data: [], error: null } : await legacyClient(supabase).from("measurement_review_events").select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at").in("document_id", drawings.map(drawing => drawing.id)).order("created_at", { ascending: true });
+  const { data: events, error: eventError } = drawings.length === 0 ? { data: [], error: null } : await legacyClient(supabase).from("measurement_review_events").select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at, note").in("document_id", drawings.map(drawing => drawing.id)).order("created_at", { ascending: true });
   if (missingWorkflowStorage(eventError)) return { catalog: [] as CatalogMeasurement[], checksums: new Map<string, string>(), available: false };
   if (eventError) throw new Error("Could not load the measurement decisions. Try again.");
   const reviewEvents = (events ?? []) as ReviewEvent[];

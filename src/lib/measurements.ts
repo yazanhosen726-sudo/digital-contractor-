@@ -1,18 +1,40 @@
-import type { PdfInspection, TextEvidence } from "./drawings";
+import type { CadEntity, CadPoint, PdfInspection, TextEvidence } from "./drawings";
+import { dxfGeometryCandidates } from "./dxf-geometry";
 
 export const MEASUREMENT_VERSION = 2;
-export const REVIEW_UNITS = ["mm", "cm", "m", "ft", "in"] as const;
+export const LENGTH_REVIEW_UNITS = ["mm", "cm", "m", "ft", "in"] as const;
+export const AREA_REVIEW_UNITS = ["mm2", "cm2", "m2", "ft2", "in2"] as const;
+export const REVIEW_UNITS = [...LENGTH_REVIEW_UNITS, ...AREA_REVIEW_UNITS] as const;
+export const MEASUREMENT_TYPES = ["length", "wall_length", "opening_length", "area", "room_area", "opening_area"] as const;
+export type MeasurementType = (typeof MEASUREMENT_TYPES)[number];
+export const MEASUREMENT_TYPE_LABELS: Record<MeasurementType, string> = {
+  length: "Linear measurement", wall_length: "Wall length", opening_length: "Opening length",
+  area: "Closed-shape area", room_area: "Room area", opening_area: "Opening area",
+};
 export type MeasurementStatus = "completed" | "partially_completed" | "requires_verification" | "failed";
 export const measurementStatusLabels: Record<MeasurementStatus, string> = {
   completed: "Completed", partially_completed: "Partially completed", requires_verification: "Requires verification", failed: "Failed",
 };
-type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" | "DXF model space" | "Not located (text recognition)"; description?: string } };
+type Source = { page: number; text: string; textItemIndexes: number[]; location: { x: number; y: number; width: number; height: number; coordinateSystem: "PDF page space" | "DXF model space" | "Not located (text recognition)"; description?: string }; geometry?: { entityId: string; entityType: CadEntity["type"]; layer: string; points: CadPoint[]; closed: boolean } };
 export type MeasurementCandidate = Source & {
   id: string; value: number; unit: (typeof REVIEW_UNITS)[number] | null;
-  method: "explicit_text_annotation" | "labeled_unitless_annotation" | "ocr_text_recognition" | "dxf_dimension_entity";
+  method: "explicit_text_annotation" | "labeled_unitless_annotation" | "ocr_text_recognition" | "dxf_dimension_entity" | "dxf_geometry_length" | "dxf_polygon_area";
+  suggestedType: MeasurementType;
   confidence: "medium" | "low"; confidenceBasis: string;
   verification: "required"; verificationReasons: string[];
 };
+export function isLengthReviewUnit(unit: string | null): unit is (typeof LENGTH_REVIEW_UNITS)[number] {
+  return LENGTH_REVIEW_UNITS.some(option => option === unit);
+}
+export function isAreaReviewUnit(unit: string | null): unit is (typeof AREA_REVIEW_UNITS)[number] {
+  return AREA_REVIEW_UNITS.some(option => option === unit);
+}
+export function reviewUnitsForCandidate(candidate: MeasurementCandidate) {
+  return candidate.method === "dxf_polygon_area" ? AREA_REVIEW_UNITS : LENGTH_REVIEW_UNITS;
+}
+export function measurementTypesForCandidate(candidate: MeasurementCandidate) {
+  return candidate.method === "dxf_polygon_area" ? ["area", "room_area", "opening_area"] as const : ["length", "wall_length", "opening_length"] as const;
+}
 export type MeasurementExtraction = {
   version: 2; extractedAt: string; sourceChecksum: string; status: MeasurementStatus;
   candidates: MeasurementCandidate[];
@@ -71,7 +93,7 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
         if (!Number.isFinite(value) || value <= 0) return;
         if (candidates.length >= MAX_CANDIDATES) { capped = true; return; }
         occupied.push({ start, end: start + raw.length });
-        candidates.push({ ...evidence(raw), id: `p${page.page}-m${candidates.length + 1}`, value, unit, method,
+        candidates.push({ ...evidence(raw), id: `p${page.page}-m${candidates.length + 1}`, value, unit, method, suggestedType: "length",
           confidence: unit && group.indexes.length === 1 ? "medium" : "low",
           confidenceBasis: "Text parsing confidence only; no engineering accuracy or drawing-element association established.",
           verification: "required", verificationReasons: ["Drawing scale has not been human-verified.", "Annotation meaning and associated drawing element require review.", ...(unit ? [] : ["Measurement unit is missing; page unit notes are not applied automatically."])] });
@@ -94,6 +116,8 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
     }
     pages.push(result);
   }
+  let duplicateGeometry = 0;
+  let curvedGeometry = 0;
   if (inspection.format === "dxf" && inspection.cad) {
     for (const dimension of inspection.cad.dimensions) {
       const explicitText = dimension.text.trim();
@@ -104,21 +128,28 @@ export function extractMeasurements(inspection: PdfInspection, sourceChecksum: s
         id: `p1-dxf-d${candidates.length + 1}`, page: 1,
         text: `DXF DIMENSION ${dimension.id}: ${dimension.value}${unit ? ` ${unit}` : " drawing units"}`,
         textItemIndexes: [], location: { x: dimension.location.x, y: dimension.location.y, width: 0, height: 0, coordinateSystem: "DXF model space", description: `Layer ${dimension.layer}` },
-        value: dimension.value, unit, method: "dxf_dimension_entity", confidence: "low",
+        value: dimension.value, unit, method: "dxf_dimension_entity", suggestedType: "length", confidence: "low",
         confidenceBasis: "Read from the DXF DIMENSION actualMeasurement field; drawing-unit interpretation and element association require review.",
         verification: "required", verificationReasons: ["Confirm the dimension against the associated DXF geometry.", ...(unit ? ["Confirm the DXF $INSUNITS declaration before approval."] : ["Measurement unit is missing; choose it during review."])],
       });
     }
+    const geometry = dxfGeometryCandidates(inspection.cad, inspection.pages[0]?.textItems ?? [], candidates.length + 1, MAX_CANDIDATES - candidates.length);
+    candidates.push(...geometry.candidates);
+    duplicateGeometry = geometry.duplicates;
+    curvedGeometry = geometry.curved;
+    capped ||= geometry.capped;
   }
   const unsupported = inspection.format === "dxf"
     ? (inspection.cad?.entities.length ?? 0) > 0 && candidates.length === 0
     : pages.some(p => p.imageOperators > 0 || (p.vectorOperators > 0 && !inspection.pages.find(i => i.page === p.page)?.textItems.some(i => i.text.trim())));
   const warnings = inspection.format === "dxf" ? [
-    "All DXF candidates are unverified. Text annotations and DIMENSION actualMeasurement values must be checked against the drawing.",
-    "DXF locations are model-space coordinates. Line length, closed-shape area and scale are not inferred automatically.",
+    "All DXF candidates are unverified. Check text, DIMENSION values and geometry against the drawing before approval.",
+    "LINE and open polyline lengths and closed straight-segment polygon areas are calculated in declared DXF units. Measurement types are suggestions only.",
+    ...(duplicateGeometry ? [`${duplicateGeometry} exact duplicate geometr${duplicateGeometry === 1 ? "y was" : "ies were"} omitted; overlapping non-identical geometry was retained.`] : []),
+    ...(curvedGeometry ? [`${curvedGeometry} curved geometr${curvedGeometry === 1 ? "y was" : "ies were"} not measured; curved segments require separate verification.`] : []),
     ...(inspection.cad?.truncated ? ["DXF extraction reached its limits; results are partial."] : []),
     ...(capped ? ["Candidate limit reached; only the first 2000 candidates were retained."] : []),
-    ...(!candidates.length ? ["No supported written dimensions or DIMENSION values found. Geometry alone was not converted into a measurement."] : []),
+    ...(!candidates.length ? ["No supported written dimensions, DIMENSION values or measurable straight-segment geometry found."] : []),
   ] : ["All candidates are unverified; no geometry-derived construction lengths were calculated.", "Locations bound contributing text items in PDF page space, not construction coordinates; rotated text needs visual review.",
     ...(unsupported ? ["Image content or geometry without text remains unmeasured. OCR and geometric measurement are not included."] : []),
     ...(capped ? ["Candidate limit reached; only the first 2000 candidates were retained."] : []),
@@ -145,7 +176,7 @@ export function withOcrReadings(extraction: MeasurementExtraction, ocr: { model:
     if (r.kind === "unit_note") { page.unitEvidence.push(src); used++; continue; }
     if (typeof r.value !== "number" || !Number.isFinite(r.value) || r.value <= 0 || candidates.length >= MAX_CANDIDATES) continue;
     const unit = r.unit && LENGTH_UNITS.has(r.unit) ? r.unit as MeasurementCandidate["unit"] : null;
-    candidates.push({ ...src, id: `p${r.page}-ocr${candidates.length + 1}`, value: r.value, unit, method: "ocr_text_recognition", confidence: "low",
+    candidates.push({ ...src, id: `p${r.page}-ocr${candidates.length + 1}`, value: r.value, unit, method: "ocr_text_recognition", suggestedType: r.kind === "area" ? "area" : "length", confidence: "low",
       confidenceBasis: `Read by AI text recognition (${ocr.model}) from a scanned page; legibility reported as ${r.legibility}. Check against the drawing.`,
       verification: "required", verificationReasons: ["Read from an image by text recognition; the value may be misread.", "Drawing scale has not been human-verified.", "Annotation meaning and associated drawing element require review.",
         ...(r.kind === "area" ? ["Printed as an area; confirm how it should be used before approval."] : []),

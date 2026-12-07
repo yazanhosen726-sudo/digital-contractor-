@@ -9,7 +9,7 @@ const INSUNITS: Record<number, CadInspection["units"]> = { 1: "in", 2: "ft", 4: 
 const UNIT_LABELS: Record<number, string> = { 1: "inches", 2: "feet", 4: "millimeters", 5: "centimeters", 6: "meters" };
 
 type Entity = IEntity & {
-  vertices?: IPoint[];
+  vertices?: (IPoint & { bulge?: number })[];
   shape?: boolean;
   startPoint?: IPoint;
   position?: IPoint;
@@ -55,7 +55,7 @@ export function inspectDxf(bytes: Uint8Array): PdfInspection {
       if (sourcePoints.length > remaining) truncated = true;
       const points = sourcePoints.slice(0, remaining);
       if (!points.length) continue;
-      entities.push({ id: String(entity.handle ?? entities.length + 1), type: entity.type, layer, points, closed: entity.type !== "LINE" && entity.shape === true });
+      entities.push({ id: String(entity.handle ?? entities.length + 1), type: entity.type, layer, points, closed: entity.type !== "LINE" && entity.shape === true, curved: (entity.vertices ?? []).some(vertex => typeof vertex.bulge === "number" && vertex.bulge !== 0) });
       pointsRetained += points.length;
       continue;
     }
