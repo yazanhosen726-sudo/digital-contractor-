@@ -23,6 +23,7 @@ vi.mock("@supabase/supabase-js", () => ({
 import {
   ASSISTANT_MODEL,
   assistantRequestSchema,
+  buildAssistantAdvisorChecks,
   buildAssistantSystemPrompt,
   buildGeminiContents,
   classifyGatewayError,
@@ -30,6 +31,7 @@ import {
   extractProviderErrorInfo,
   MAX_HISTORY_MESSAGES,
   trimHistoryForModel,
+  type ProjectAssistantContext,
 } from "./assistant";
 import {
   authenticateAssistantRequest,
@@ -58,6 +60,8 @@ function makeFakeSupabase(options?: {
   claimsError?: Error | null;
   claimsSub?: string | null;
   legacyMissing?: boolean;
+  documents?: Record<string, unknown>[];
+  tableOverrides?: Record<string, { data: unknown[] | null; error: unknown }>;
   calls?: Array<{ table: string; filters: Array<[string, string, unknown]> }>;
 }) {
   const calls = options?.calls ?? [];
@@ -77,6 +81,53 @@ function makeFakeSupabase(options?: {
       : options.projectRow;
 
   const missingError = { code: "PGRST205", message: "Could not find the table in schema cache" };
+  const legacyTables = [
+    "takeoff_items",
+    "boqs",
+    "measurement_review_events",
+    "procurement_items",
+    "receivable_lines",
+  ];
+
+  const defaultDocs = [
+    {
+      id: "doc-1",
+      file_name: "plan-a.pdf",
+      kind: "drawing",
+      mime_type: "application/pdf",
+      size_bytes: 2048,
+      status: "needs_review",
+      created_at: "2026-01-05T10:00:00Z",
+      extraction_model: "unpdf-1.4.0",
+      extraction_issues: ["Unverified annotation"],
+      extracted_data: {
+        checksum: "abcdef1234567890",
+        inspection: {
+          format: "pdf",
+          pageCount: 2,
+          warnings: ["Page-space only"],
+          pages: [{ page: 1, textItems: [{ text: "Wall length 4.5 m" }] }],
+        },
+        measurements: {
+          version: 1,
+          sourceChecksum: "abcdef1234567890",
+          status: "requires_verification",
+          candidates: [
+            {
+              id: "c1",
+              page: 1,
+              value: 4.5,
+              unit: "m",
+              suggestedType: "wall_length",
+              method: "explicit_text_annotation",
+              verification: "required",
+              text: "4.5 m",
+            },
+          ],
+        },
+      },
+    },
+  ];
 
   return {
     auth: {
@@ -88,84 +139,65 @@ function makeFakeSupabase(options?: {
     from(table: string) {
       const record = { table, filters: [] as Array<[string, string, unknown]> };
       calls.push(record);
+      const resolveTable = (): { data: unknown[] | null; error: unknown } => {
+        if (options?.legacyMissing && legacyTables.includes(table)) {
+          return { data: null, error: missingError };
+        }
+        if (table === "documents") {
+          return { data: options?.documents ?? defaultDocs, error: null };
+        }
+        if (options?.tableOverrides && table in options.tableOverrides) {
+          return options.tableOverrides[table]!;
+        }
+        const tableData: Record<string, unknown[]> = {
+          expenses: [
+            {
+              id: "e1",
+              project_id: PROJECT_ID,
+              category_id: null,
+              supplier_id: null,
+              purchase_order_id: null,
+              invoice_number: "INV-EXP-1",
+              description: "Concrete pour",
+              currency: "USD",
+              total_amount: 25000,
+              transaction_date: "2026-01-10",
+              status: "recorded",
+              approval_status: "approved",
+              needs_review: false,
+              review_reasons: [],
+            },
+          ],
+          purchase_orders: [],
+          budget_revisions: [],
+          receivables: [
+            { id: "r1", project_id: PROJECT_ID, reference: "INV-001", issue_date: "2026-01-01", due_date: null, currency: "USD", total_amount: 50000, status: "issued", source_boq_id: null, notes: null },
+            { id: "r2", project_id: PROJECT_ID, reference: "INV-002", issue_date: "2026-01-02", due_date: null, currency: "USD", total_amount: 12000, status: "draft", source_boq_id: null, notes: null },
+          ],
+          payments: [],
+          exchange_rates: [],
+        };
+        return { data: tableData[table] ?? [], error: null };
+      };
       const chain: Record<string, unknown> = {
         select: () => chain,
         eq: (col: string, val: unknown) => {
           record.filters.push(["eq", col, val]);
           return chain;
         },
+        in: (col: string, vals: unknown[]) => {
+          record.filters.push(["in", col, vals]);
+          return chain;
+        },
         order: () => chain,
-        limit: () => {
-          if (
-            options?.legacyMissing &&
-            ["takeoff_items", "boqs", "measurement_review_events", "procurement_items", "receivable_lines"].includes(table)
-          ) {
-            return Promise.resolve({ data: null, error: missingError });
-          }
-          if (table === "documents") {
-            return Promise.resolve({
-              data: [
-                {
-                  file_name: "plan-a.pdf",
-                  mime_type: "application/pdf",
-                  status: "needs_review",
-                  extraction_issues: ["Unverified annotation"],
-                  extracted_data: {
-                    checksum: "abcdef1234567890",
-                    inspection: { format: "pdf", pageCount: 2, warnings: ["Page-space only"] },
-                    measurements: {
-                      status: "requires_verification",
-                      candidates: [
-                        {
-                          id: "c1",
-                          page: 1,
-                          value: 4.5,
-                          unit: "m",
-                          suggestedType: "wall_length",
-                          method: "explicit_text_annotation",
-                          verification: "required",
-                          text: "4.5 m",
-                        },
-                      ],
-                    },
-                  },
-                },
-              ],
-              error: null,
-            });
-          }
-          return Promise.resolve({ data: [], error: null });
+        limit: () => Promise.resolve(resolveTable()),
+        maybeSingle: () => {
+          if (table === "projects") return Promise.resolve({ data: projectRow, error: null });
+          const res = resolveTable();
+          return Promise.resolve({ data: res.data?.[0] ?? null, error: res.error });
         },
-        maybeSingle: () =>
-          Promise.resolve({ data: table === "projects" ? projectRow : null, error: null }),
-        then: (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) => {
-          const tableData: Record<string, unknown[]> = {
-            expenses: [
-              {
-                id: "e1",
-                project_id: PROJECT_ID,
-                category_id: null,
-                supplier_id: null,
-                purchase_order_id: null,
-                currency: "USD",
-                total_amount: 25000,
-                transaction_date: "2026-01-10",
-                status: "recorded",
-                approval_status: "approved",
-                needs_review: false,
-              },
-            ],
-            purchase_orders: [],
-            budget_revisions: [],
-            receivables: [
-              { id: "r1", project_id: PROJECT_ID, currency: "USD", total_amount: 50000, status: "issued" },
-              { id: "r2", project_id: PROJECT_ID, currency: "USD", total_amount: 12000, status: "draft" },
-            ],
-            payments: [],
-            exchange_rates: [],
-          };
-          return Promise.resolve({ data: tableData[table] ?? [], error: null }).then(resolve, reject);
-        },
+        then: (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+          Promise.resolve(resolveTable()).then(resolve, reject),
       };
       return chain;
     },
@@ -435,9 +467,471 @@ describe("assistant auth, project scoping & streaming", () => {
     expect(docsCall?.filters).toContainEqual(["eq", "project_id", PROJECT_ID]);
 
     const prompt = buildAssistantSystemPrompt(ctx);
-    expect(prompt).toContain("EXTRACTED / UNVERIFIED");
+    expect(prompt).toContain("APPROVED / RECORDED");
+    expect(prompt).toContain("ESTIMATED / INDICATIVE");
     expect(prompt).toContain("plan-a.pdf");
     expect(prompt).toContain("moduleAvailability");
+  });
+
+  it("loads full project details, documents, reviews, takeoff, BOQ, financial details, and procurement", async () => {
+    const sb = makeFakeSupabase({
+      projectRow: {
+        id: PROJECT_ID,
+        org_id: ORG_ID,
+        code: "PRJ-202",
+        name: "Tower B",
+        client_id: "client-1",
+        location: "Amman",
+        status: "active",
+        start_date: "2026-01-01",
+        expected_completion_date: "2026-12-31",
+        currency: "USD",
+        original_budget: 200000,
+        contract_value: 260000,
+        notes: "Fast-track concrete shell",
+      },
+      documents: [
+        {
+          id: "doc-pdf",
+          file_name: "structural.pdf",
+          kind: "drawing",
+          mime_type: "application/pdf",
+          size_bytes: 4096,
+          status: "needs_review",
+          created_at: "2026-01-05T10:00:00Z",
+          extraction_model: "unpdf-1.4.0",
+          extraction_issues: [],
+          extracted_data: {
+            checksum: "checksum-pdf",
+            inspection: {
+              format: "pdf",
+              pageCount: 2,
+              warnings: [],
+              pages: [{ page: 1, textItems: [{ text: "Slab" }, { text: "thickness 250 mm" }] }],
+            },
+            measurements: {
+              version: 2,
+              sourceChecksum: "checksum-pdf",
+              status: "requires_verification",
+              candidates: [
+                { id: "c1", page: 1, value: 4, unit: "m", suggestedType: "length", method: "text", verification: "required", text: "4 m" },
+                { id: "c2", page: 1, value: 5, unit: "m", suggestedType: "length", method: "text", verification: "required", text: "5 m" },
+              ],
+            },
+          },
+        },
+        {
+          id: "doc-dxf",
+          file_name: "floor.dxf",
+          kind: "drawing",
+          mime_type: "image/vnd.dxf",
+          size_bytes: 8192,
+          status: "needs_review",
+          created_at: "2026-01-06T10:00:00Z",
+          extraction_model: "dxf-parser-1.1.2",
+          extraction_issues: [],
+          extracted_data: {
+            checksum: "checksum-dxf",
+            inspection: {
+              format: "dxf",
+              pageCount: 1,
+              warnings: [],
+              cad: { units: "m", layers: ["WALLS", "DIMS"], entities: [{ id: "e1" }], dimensions: [{ layer: "DIMS", text: "6.0 m", value: 6 }], truncated: false },
+            },
+          },
+        },
+        {
+          id: "doc-contract",
+          file_name: "signed-contract.pdf",
+          kind: "contract",
+          mime_type: "application/pdf",
+          size_bytes: 10240,
+          status: "verified",
+          created_at: "2026-01-02T10:00:00Z",
+          extraction_model: null,
+          extraction_issues: [],
+          extracted_data: { summary: "Fixed-price lump sum contract" },
+        },
+      ],
+      tableOverrides: {
+        clients: { data: [{ name: "Apex Holdings", email: "pm@apex.example", phone: null, address: "Downtown" }], error: null },
+        milestones: { data: [{ title: "Excavation", due_date: "2026-02-01", completed_at: "2026-01-28T00:00:00Z", verified: true, notes: null }], error: null },
+        project_budget_lines: { data: [{ category_id: "cat-1", planned_amount: 90000, notes: "Concrete & steel" }], error: null },
+        expense_categories: { data: [{ id: "cat-1", name: "Structure" }], error: null },
+        suppliers: { data: [{ id: "sup-1", name: "ReadyMix Co", contact_name: "Omar", supplies: ["concrete"] }], error: null },
+        workers: { data: [{ id: "w-1", name: "Ali", trade: "Mason" }], error: null },
+        labor_entries: { data: [{ work_date: "2026-01-12", worker_id: "w-1", quantity: 2, unit: "days", rate: 100, currency: "USD", amount: 200, status: "recorded", notes: null }], error: null },
+        measurement_review_events: {
+          data: [
+            { document_id: "doc-pdf", candidate_id: "c1", source_checksum: "checksum-pdf", action: "approved", corrected_value: 4.5, corrected_unit: "m", actor_id: "u1", created_at: "2026-01-07T10:00:00Z", note: "Checked on site" },
+            { document_id: "doc-pdf", candidate_id: "c2", source_checksum: "checksum-pdf", action: "rejected", corrected_value: null, corrected_unit: null, actor_id: "u1", created_at: "2026-01-07T11:00:00Z", note: null },
+          ],
+          error: null,
+        },
+        takeoff_items: {
+          data: [
+            { id: "t1", name: "North Wall", category: "Walls", unit: "m", basis: "calculated", method: "individual", factor: null, manual_quantity: null, notes: null },
+            { id: "t2", name: "Allowances", category: "Misc", unit: "ea", basis: "manual", method: null, factor: null, manual_quantity: 5, notes: "Allowance" },
+          ],
+          error: null,
+        },
+        takeoff_item_sources: {
+          data: [{ item_id: "t1", document_id: "doc-pdf", candidate_id: "c1", source_checksum: "checksum-pdf", occurrence: 1 }],
+          error: null,
+        },
+        boqs: { data: [{ id: "b1", title: "Main BOQ", reference: "BOQ-01", revision: 2, status: "issued", issued_at: "2026-01-08T00:00:00Z" }], error: null },
+        boq_items: {
+          data: [{ boq_id: "b1", item_number: "1.1", section: "Concrete", category: "Structure", description: "Footing concrete", unit: "m3", quantity: 10, calculated_quantity: 10, basis: "calculated", material_unit_rate: 100, labor_unit_rate: 20, notes: null }],
+          error: null,
+        },
+        expense_lines: { data: [{ expense_id: "e1", item_name: "C30 Concrete", quantity: 200, unit: "m3", unit_price: 125, line_total: 25000, delivery_included: true }], error: null },
+        receivable_lines: { data: [{ receivable_id: "r1", description: "Milestone 1", unit: "m3", quantity: 10, material_unit_rate: 100, labor_unit_rate: 20, line_total: 1200 }], error: null },
+        procurement_items: { data: [{ id: "p1", material_name: "Rebar 16mm", description: null, required_quantity: 50, unit: "ton", boq_reference: "1.2", phase: "Foundation", required_date: "2026-02-15", priority: "high", status: "scheduled", notes: null }], error: null },
+        procurement_deliveries: { data: [{ procurement_item_id: "p1", delivery_quantity: 15, status: "delivered" }, { procurement_item_id: "p1", delivery_quantity: 20, status: "planned" }], error: null },
+        purchase_estimates: { data: [{ id: "est-1", document_number: "PE-001", revision: 1, status: "draft", document_date: "2026-01-09", planned_delivery_date: null, supplier_name: "SteelCo", currency: "USD", grand_total: 5000 }], error: null },
+        purchase_estimate_lines: { data: [{ estimate_id: "est-1", material_name: "Rebar 16mm", quantity: 5, unit: "ton", estimated_unit_price: 1000, line_total: 5000 }], error: null },
+        procurement_price_catalog: { data: [{ material: "Cement", unit: "bag", estimated_price: 8, currency: "USD", price_date: "2026-01-01", source_ref: "Market avg" }], error: null },
+      },
+    });
+
+    const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID);
+
+    expect(ctx.project.client?.name).toBe("Apex Holdings");
+    expect(ctx.project.milestones?.[0]).toMatchObject({ title: "Excavation", verified: true });
+    expect(ctx.project.budgetLines?.[0]).toMatchObject({ categoryName: "Structure", plannedAmount: "90000.00" });
+    expect(ctx.otherDocuments?.items[0]).toMatchObject({ fileName: "signed-contract.pdf", kind: "contract" });
+    expect(ctx.drawings.items[0]?.textExcerpt).toContain("Slab thickness 250 mm");
+    expect(ctx.drawings.items[0]?.reviewTotals).toEqual({ approved: 1, pending: 0, rejected: 1 });
+    expect(ctx.drawings.items[0]?.approvedMeasurements?.[0]).toMatchObject({ candidateId: "c1", value: 4.5, unit: "m", corrected: true });
+    expect(ctx.drawings.items[1]?.cadSummary).toMatchObject({ units: "m", entityCount: 1, dimensionCount: 1 });
+    expect(ctx.takeoff?.items[0]).toMatchObject({ name: "North Wall", quantity: 4.5, quantityStatus: "approved_derived" });
+    expect(ctx.takeoff?.items[1]).toMatchObject({ name: "Allowances", quantity: 5, quantityStatus: "manual_unverified_source" });
+    expect(ctx.boq?.documents[0]).toMatchObject({ title: "Main BOQ", revision: 2, status: "issued", estimatedTotalCost: "1200.00" });
+    expect(ctx.boq?.items[0]).toMatchObject({ itemNumber: "1.1", estimatedLineTotal: "1200.00" });
+    expect(ctx.financials.details?.expenses[0]).toMatchObject({ invoiceNumber: "INV-EXP-1", isActualCost: true });
+    expect(ctx.financials.details?.expenseLines[0]?.itemName).toBe("C30 Concrete");
+    expect(ctx.financials.details?.invoiceLines[0]?.invoiceReference).toBe("INV-001");
+    expect(ctx.financials.details?.laborEntries[0]).toMatchObject({ workerName: "Ali", trade: "Mason", amount: "200.00" });
+    expect(ctx.procurement?.items[0]).toMatchObject({ materialName: "Rebar 16mm", deliveredQuantity: 15, plannedDeliveryQuantity: 20 });
+    expect(ctx.procurement?.purchaseEstimates[0]?.kind).toBe("indicative_estimate_not_quotation");
+    expect(ctx.procurement?.priceCatalog[0]?.kind).toBe("indicative_estimate_not_quotation");
+    expect(ctx.advisorChecks?.budgetVsActual.varianceStatus).toBe("within_budget");
+    expect(ctx.advisorChecks?.procurementGaps.shortfallItems[0]).toMatchObject({
+      materialName: "Rebar 16mm",
+      shortfall: 15,
+    });
+  });
+
+  it("computes deterministic advisor checks and builds construction advisor prompt instructions", () => {
+    const sampleContext: ProjectAssistantContext = {
+      project: {
+        id: PROJECT_ID,
+        code: "PRJ-303",
+        name: "Villa North",
+        location: "Amman",
+        status: "active",
+        currency: "USD",
+        originalBudget: "100000.00",
+        contractValue: "130000.00",
+        milestones: [
+          { title: "Foundation Pour", dueDate: "2026-01-15", completedAt: null, verified: false, notes: null },
+          { title: "Excavation", dueDate: "2026-01-05", completedAt: "2026-01-04", verified: true, notes: null },
+        ],
+        budgetLines: [
+          { categoryName: "Concrete", plannedAmount: "60000.25", notes: null },
+          { categoryName: "Steel", plannedAmount: "50000.50", notes: null },
+        ],
+      },
+      financials: {
+        source: "financialReport (approved/recorded records only)",
+        approvedBudget: "100000.00",
+        actualCost: "85000.00",
+        openCommitments: "22000.00",
+        remainingBudget: "15000.00",
+        availableAfterCommitments: "-7000.00",
+        budgetConsumptionPct: 85,
+        projectedMargin: "23000.00",
+        invoicedRevenueByCurrency: { USD: "40000.00" },
+        receivablesByCurrency: { USD: "15000.00" },
+        payablesByCurrency: { USD: "5000.00" },
+        cashInByCurrency: { USD: "25000.00" },
+        cashOutByCurrency: { USD: "80000.00" },
+        netCashByCurrency: { USD: "-55000.00" },
+        expensesNeedingReviewCount: 2,
+        issues: ["missing_fx_rate"],
+        recordCounts: {
+          expenses: 4,
+          purchaseOrders: 3,
+          budgetRevisions: 1,
+          issuedInvoices: 2,
+          draftInvoices: 1,
+          payments: 2,
+        },
+        details: {
+          truncated: {
+            expenses: false,
+            purchaseOrders: true,
+            invoices: false,
+            budgetRevisions: false,
+            payments: false,
+            laborEntries: false,
+            expenseLines: false,
+            invoiceLines: false,
+          },
+          expenses: [
+            {
+              date: "2026-01-10",
+              invoiceNumber: "EXP-1",
+              description: "Concrete",
+              supplierName: "ReadyMix",
+              categoryName: "Concrete",
+              currency: "USD",
+              totalAmount: "85000.00",
+              status: "recorded",
+              approvalStatus: "approved",
+              needsReview: false,
+              reviewReasons: [],
+              purchaseOrderId: null,
+              isActualCost: true,
+            },
+            {
+              date: "2026-01-18",
+              invoiceNumber: "EXP-2",
+              description: "Steel delivery",
+              supplierName: "SteelCo",
+              categoryName: "Steel",
+              currency: "USD",
+              totalAmount: "5000.00",
+              status: "recorded",
+              approvalStatus: "pending",
+              needsReview: true,
+              reviewReasons: ["Missing PO"],
+              purchaseOrderId: null,
+              isActualCost: false,
+            },
+          ],
+          expenseLines: [],
+          purchaseOrders: [
+            { poNumber: "PO-1", supplierName: "SteelCo", orderDate: "2026-01-02", expectedDeliveryDate: null, currency: "USD", totalAmount: "22000.00", status: "issued", notes: null },
+            { poNumber: "PO-2", supplierName: "ReadyMix", orderDate: "2026-01-03", expectedDeliveryDate: null, currency: "USD", totalAmount: "1000.00", status: "draft", notes: null },
+            { poNumber: "PO-3", supplierName: "WoodCo", orderDate: "2026-01-01", expectedDeliveryDate: null, currency: "USD", totalAmount: "500.00", status: "closed", notes: null },
+          ],
+          invoices: [
+            { reference: "INV-1", issueDate: "2026-01-01", dueDate: "2026-01-10", currency: "USD", totalAmount: "25000.00", status: "issued", sourceBoqId: "b1", notes: null },
+            { reference: "INV-2", issueDate: "2026-01-20", dueDate: "2026-03-01", currency: "USD", totalAmount: "15000.00", status: "issued", sourceBoqId: null, notes: null },
+            { reference: "DRAFT-1", issueDate: "2026-01-25", dueDate: null, currency: "USD", totalAmount: "8000.00", status: "draft", sourceBoqId: "b1", notes: null },
+          ],
+          invoiceLines: [],
+          budgetRevisions: [
+            { amountDelta: "15000.00", reason: "Extra steel", status: "pending", decidedAt: null, createdAt: "2026-01-19T00:00:00Z" },
+          ],
+          payments: [],
+          laborEntries: [],
+        },
+      },
+      drawings: {
+        totalShown: 1,
+        truncated: false,
+        items: [
+          {
+            id: "doc-1",
+            fileName: "plan.pdf",
+            format: "pdf",
+            status: "needs_review",
+            pageCount: 1,
+            checksumPrefix: "abc",
+            warnings: [],
+            extractedCandidateCount: 3,
+            measurementStatus: "requires_verification",
+            ocrError: null,
+            reviewTotals: { approved: 1, pending: 2, rejected: 0 },
+            unverifiedSamples: [],
+          },
+        ],
+      },
+      takeoff: {
+        available: true,
+        unavailableReason: null,
+        totalItems: 2,
+        truncated: false,
+        items: [
+          {
+            name: "North Wall",
+            category: "Walls",
+            unit: "m",
+            basis: "calculated",
+            method: "individual",
+            factor: null,
+            quantity: 12.5,
+            quantityStatus: "approved_derived",
+            calculationError: null,
+            sourceCount: 1,
+            sources: [{ fileName: "plan.pdf", candidateId: "c1", occurrence: 1 }],
+            notes: null,
+          },
+          {
+            name: "Misc Allowance",
+            category: "Misc",
+            unit: "ea",
+            basis: "manual",
+            method: null,
+            factor: null,
+            quantity: 3,
+            quantityStatus: "manual_unverified_source",
+            calculationError: null,
+            sourceCount: 0,
+            sources: [],
+            notes: null,
+          },
+        ],
+      },
+      boq: {
+        available: true,
+        costRatesAvailable: true,
+        unavailableReason: null,
+        totalDocuments: 2,
+        truncatedDocuments: false,
+        truncatedItems: false,
+        documents: [
+          { id: "b1", title: "Main BOQ", reference: "BOQ-1", revision: 1, status: "issued", issuedAt: "2026-01-05", itemCount: 2, estimatedTotalCost: "5000.00" },
+          { id: "b2", title: "VO BOQ", reference: "BOQ-2", revision: 1, status: "draft", issuedAt: null, itemCount: 1, estimatedTotalCost: null },
+        ],
+        items: [
+          {
+            boqTitle: "Main BOQ",
+            boqStatus: "issued",
+            itemNumber: "1.1",
+            section: "Masonry",
+            category: "Walls",
+            description: "  north   wall ",
+            unit: "M",
+            quantity: 15,
+            calculatedQuantity: 15,
+            basis: "manual",
+            materialUnitRate: "100.00",
+            laborUnitRate: "20.00",
+            estimatedLineTotal: "1800.00",
+            notes: null,
+          },
+          {
+            boqTitle: "Main BOQ",
+            boqStatus: "issued",
+            itemNumber: "1.2",
+            section: "Masonry",
+            category: "Walls",
+            description: "North Wall",
+            unit: "m2",
+            quantity: 40,
+            calculatedQuantity: 40,
+            basis: "manual",
+            materialUnitRate: null,
+            laborUnitRate: null,
+            estimatedLineTotal: null,
+            notes: null,
+          },
+        ],
+      },
+      procurement: {
+        workflowsAvailable: true,
+        unavailableReason: null,
+        suppliers: [{ name: "SteelCo", supplies: ["rebar"], contactName: null }],
+        items: [
+          {
+            materialName: "Rebar 16mm",
+            description: null,
+            requiredQuantity: 50,
+            unit: "ton",
+            boqReference: "2.1",
+            phase: "Foundation",
+            requiredDate: "2026-02-01",
+            priority: "high",
+            status: "scheduled",
+            deliveredQuantity: 15,
+            plannedDeliveryQuantity: 20,
+            notes: null,
+          },
+        ],
+        purchaseEstimates: [],
+        priceCatalog: [],
+      },
+      moduleAvailability: {
+        takeoff: true,
+        boq: true,
+        measurementReviews: true,
+        procurementWorkflows: true,
+        invoiceDraftLines: true,
+      },
+      unavailableReason: {
+        takeoff: null,
+        boq: null,
+        measurementReviews: null,
+        procurementWorkflows: null,
+        invoiceDraftLines: null,
+      },
+      dataRules: {
+        readOnly: true,
+        approvedQuantitiesNote: "approved",
+        extractedMeasurementsNote: "extracted",
+      },
+    };
+
+    const checks = buildAssistantAdvisorChecks(sampleContext, { todayIso: "2026-02-01" });
+    expect(checks.budgetVsActual).toMatchObject({
+      varianceStatus: "over_committed",
+      plannedBudgetLinesTotal: "110000.75",
+      plannedLinesVsApprovedDiff: "10000.75",
+    });
+    expect(checks.invoicesAndReceivables).toMatchObject({
+      draftCount: 1,
+      issuedCount: 2,
+      draftTotalsByCurrency: { USD: "8000.00" },
+      issuedTotalsByCurrency: { USD: "40000.00" },
+      overdueIssuedRefs: ["INV-1 (due 2026-01-10)"],
+      boqLinkedCount: 2,
+    });
+    expect(checks.boqVsTakeoff.exactMatches).toHaveLength(1);
+    expect(checks.boqVsTakeoff.exactMatches[0]).toMatchObject({
+      itemNumber: "1.1",
+      boqQuantity: 15,
+      takeoffQuantity: 12.5,
+      boqMinusTakeoff: 2.5,
+      verificationStatus: "boq_issued_takeoff_approved",
+    });
+    expect(checks.procurementGaps).toMatchObject({
+      draftPoCount: 1,
+      openPoCount: 1,
+      closedOrCancelledPoCount: 1,
+      poTruncated: true,
+    });
+    expect(checks.procurementGaps.shortfallItems[0]).toMatchObject({
+      materialName: "Rebar 16mm",
+      shortfall: 15,
+    });
+    expect(checks.procurementGaps.verificationLimitation).toContain("PO line-item");
+    expect(checks.verificationAndRisks).toMatchObject({
+      expensesNeedingReviewCount: 2,
+      unapprovedOrDraftExpenseCountInLoaded: 1,
+      pendingBudgetRevisionsCountInLoaded: 1,
+      unverifiedOverdueMilestones: ["Foundation Pour (due 2026-01-15)"],
+      drawingsWithPendingOrUnreviewedCandidates: 1,
+      manualTakeoffItemsCount: 1,
+      draftBoqCount: 1,
+      issuedBoqCount: 1,
+      financialIssuesCount: 1,
+      truncatedSections: ["financials.purchaseOrders"],
+    });
+
+    const prompt = buildAssistantSystemPrompt(sampleContext);
+    expect(sampleContext.advisorChecks).toBeUndefined();
+    expect(prompt).toContain("construction project advisor");
+    expect(prompt).toContain("first 1-2 sentences");
+    expect(prompt).toContain("Arabic or English");
+    expect(prompt).toContain("AT MOST ONE focused clarification question");
+    expect(prompt).toContain("mobile screen");
+    expect(prompt).toContain("Never claim to have created, edited, approved, issued, saved, or deleted");
+    expect(prompt).toContain("[Advisor Checks]");
+    expect(prompt).toContain('"varianceStatus":"over_committed"');
+    expect(prompt).toContain('"boqMinusTakeoff":2.5');
   });
 
   it("returns 404 when the requested project is not accessible", async () => {

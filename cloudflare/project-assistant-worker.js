@@ -24,9 +24,21 @@ const MAX_MESSAGE_CHARS = 2000;
 const MAX_REQUEST_BODY_BYTES = 32768;
 const MAX_OUTPUT_TOKENS = 900;
 const MAX_CONTEXT_DOCUMENTS = 12;
+const MAX_CONTEXT_OTHER_DOCUMENTS = 12;
 const MAX_CANDIDATES_PER_DOCUMENT = 10;
+const MAX_CONTEXT_LIST_ITEMS = 25;
+const MAX_CONTEXT_BOQS = 10;
+const MAX_CONTEXT_BOQ_ITEMS = 60;
+const MAX_CONTEXT_TAKEOFF_ITEMS = 40;
+const MAX_CONTEXT_PROCUREMENT_ITEMS = 30;
+const MAX_CONTEXT_ESTIMATES = 10;
+const MAX_CONTEXT_LINE_ITEMS = 40;
+const MAX_DRAWING_TEXT_EXCERPT_CHARS = 600;
+const MAX_DOC_DATA_EXCERPT_CHARS = 400;
 const MAX_PROVIDER_ERROR_BYTES = 16384;
 const MAX_TOKEN_CHARS = 4096;
+const MEASUREMENT_VERSION = 2;
+const REVIEW_METADATA_PREFIX = "dc-review:";
 
 const AI_UNAVAILABLE_MESSAGE =
   "AI assistant service is not available right now. Check workspace AI configuration.";
@@ -349,6 +361,12 @@ function isMissingInvoiceDraftSchema(error) {
     return /source_boq_id|material_unit_rate|labor_unit_rate|receivable_lines/i.test(text);
   }
   return false;
+}
+
+function isMissingBoqCostColumns(error) {
+  if (!error || (error.code !== "PGRST204" && error.code !== "42703")) return false;
+  const text = String(error.message || "") + " " + String(error.details || "");
+  return /material_unit_rate|labor_unit_rate/i.test(text);
 }
 
 // ===== Errors and secret-free classification =====
@@ -845,19 +863,408 @@ function buildGeminiContents(messages) {
   return contents;
 }
 
+function parseDecimalCents(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const sign = match[1] === "-" ? -BigInt(1) : BigInt(1);
+  const whole = BigInt(match[2] || "0");
+  const fracRaw = match[3] || "";
+  const fracPadded = (fracRaw + "00").slice(0, 2);
+  let cents = whole * BigInt(100) + BigInt(fracPadded);
+  if (fracRaw.length > 2 && Number(fracRaw[2]) >= 5) {
+    cents += BigInt(1);
+  }
+  return sign * cents;
+}
+
+function formatCents(cents) {
+  const negative = cents < BigInt(0);
+  const abs = negative ? -cents : cents;
+  const whole = abs / BigInt(100);
+  const frac = (abs % BigInt(100)).toString().padStart(2, "0");
+  return (negative ? "-" : "") + whole.toString() + "." + frac;
+}
+
+function normalizeMatchKey(value) {
+  if (typeof value !== "string") return "";
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function roundQty(value) {
+  return Math.round(value * 10000) / 10000;
+}
+
+function buildAdvisorChecks(context, todayIsoArg) {
+  const todayIso =
+    typeof todayIsoArg === "string" && todayIsoArg
+      ? todayIsoArg
+      : new Date().toISOString().slice(0, 10);
+  const details = context.financials.details || null;
+  const zero = BigInt(0);
+
+  const approvedBudgetCents = parseDecimalCents(context.financials.approvedBudget);
+  const actualCostCents = parseDecimalCents(context.financials.actualCost);
+  const remainingCents = parseDecimalCents(context.financials.remainingBudget);
+  const availableAfterCommitmentsCents = parseDecimalCents(
+    context.financials.availableAfterCommitments,
+  );
+
+  let varianceStatus = "insufficient_data";
+  if (remainingCents !== null && remainingCents < zero) {
+    varianceStatus = "over_budget";
+  } else if (availableAfterCommitmentsCents !== null && availableAfterCommitmentsCents < zero) {
+    varianceStatus = "over_committed";
+  } else if (approvedBudgetCents !== null && actualCostCents !== null) {
+    varianceStatus = "within_budget";
+  }
+
+  let plannedTotalCents = null;
+  const budgetLines = Array.isArray(context.project.budgetLines) ? context.project.budgetLines : [];
+  if (budgetLines.length > 0) {
+    let sum = zero;
+    let sawValid = false;
+    for (let i = 0; i < budgetLines.length; i += 1) {
+      const parsed = parseDecimalCents(budgetLines[i].plannedAmount);
+      if (parsed !== null) {
+        sum += parsed;
+        sawValid = true;
+      }
+    }
+    if (sawValid) plannedTotalCents = sum;
+  }
+  const plannedLinesVsApprovedDiff =
+    plannedTotalCents !== null &&
+    approvedBudgetCents !== null &&
+    plannedTotalCents !== approvedBudgetCents
+      ? formatCents(plannedTotalCents - approvedBudgetCents)
+      : null;
+
+  const draftTotalsMap = new Map();
+  const issuedTotalsMap = new Map();
+  const overdueIssuedRefs = [];
+  let voidCountInLoaded = 0;
+  let boqLinkedCount = 0;
+
+  const invoices = details && Array.isArray(details.invoices) ? details.invoices : [];
+  for (let i = 0; i < invoices.length; i += 1) {
+    const inv = invoices[i];
+    if (inv.sourceBoqId) boqLinkedCount += 1;
+    const amt = parseDecimalCents(inv.totalAmount);
+    if (inv.status === "draft") {
+      if (amt !== null) {
+        draftTotalsMap.set(inv.currency, (draftTotalsMap.get(inv.currency) || zero) + amt);
+      }
+    } else if (inv.status === "issued") {
+      if (amt !== null) {
+        issuedTotalsMap.set(inv.currency, (issuedTotalsMap.get(inv.currency) || zero) + amt);
+      }
+      if (inv.dueDate && inv.dueDate < todayIso && overdueIssuedRefs.length < 5) {
+        overdueIssuedRefs.push(inv.reference + " (due " + inv.dueDate + ")");
+      }
+    } else if (inv.status === "void") {
+      voidCountInLoaded += 1;
+    }
+  }
+
+  const draftTotalsByCurrency = {};
+  draftTotalsMap.forEach(function (cents, currency) {
+    draftTotalsByCurrency[currency] = formatCents(cents);
+  });
+  const issuedTotalsByCurrency = {};
+  issuedTotalsMap.forEach(function (cents, currency) {
+    issuedTotalsByCurrency[currency] = formatCents(cents);
+  });
+
+  const boqObj = context.boq || null;
+  const takeoffObj = context.takeoff || null;
+  const boqAvailable = Boolean(boqObj && boqObj.available);
+  const takeoffAvailable = Boolean(takeoffObj && takeoffObj.available);
+  const boqItems = boqAvailable && Array.isArray(boqObj.items) ? boqObj.items : [];
+  const takeoffItems = takeoffAvailable && Array.isArray(takeoffObj.items) ? takeoffObj.items : [];
+
+  const takeoffByKey = new Map();
+  for (let i = 0; i < takeoffItems.length; i += 1) {
+    const item = takeoffItems[i];
+    const unitKey = normalizeMatchKey(item.unit);
+    const nameKey = normalizeMatchKey(item.name);
+    const key = nameKey + "::" + unitKey;
+    if (unitKey && nameKey && !takeoffByKey.has(key)) {
+      takeoffByKey.set(key, item);
+    }
+  }
+
+  const exactMatches = [];
+  if (boqAvailable && takeoffAvailable) {
+    for (let i = 0; i < boqItems.length; i += 1) {
+      if (exactMatches.length >= 8) break;
+      const boqItem = boqItems[i];
+      const unitKey = normalizeMatchKey(boqItem.unit);
+      if (!unitKey) continue;
+      const descKey = normalizeMatchKey(boqItem.description);
+      const secKey = normalizeMatchKey(boqItem.section);
+      const match =
+        (descKey ? takeoffByKey.get(descKey + "::" + unitKey) : undefined) ||
+        (secKey ? takeoffByKey.get(secKey + "::" + unitKey) : undefined);
+      if (!match) continue;
+      const boqQty =
+        boqItem.quantity !== null && boqItem.quantity !== undefined
+          ? boqItem.quantity
+          : boqItem.calculatedQuantity;
+      const takeoffQty = match.quantity;
+      const diff =
+        typeof boqQty === "number" &&
+        Number.isFinite(boqQty) &&
+        typeof takeoffQty === "number" &&
+        Number.isFinite(takeoffQty)
+          ? roundQty(boqQty - takeoffQty)
+          : null;
+      const bothVerified =
+        boqItem.boqStatus === "issued" && match.quantityStatus === "approved_derived";
+      exactMatches.push({
+        boqTitle: boqItem.boqTitle,
+        itemNumber: boqItem.itemNumber,
+        boqStatus: boqItem.boqStatus,
+        boqQuantity: typeof boqQty === "number" && Number.isFinite(boqQty) ? boqQty : null,
+        takeoffName: match.name,
+        takeoffQuantity:
+          typeof takeoffQty === "number" && Number.isFinite(takeoffQty) ? takeoffQty : null,
+        takeoffQuantityStatus: match.quantityStatus,
+        unit: boqItem.unit || match.unit,
+        boqMinusTakeoff: diff,
+        verificationStatus: bothVerified
+          ? "boq_issued_takeoff_approved"
+          : "contains_draft_or_unverified",
+      });
+    }
+  }
+
+  let draftPoCount = 0;
+  let openPoCount = 0;
+  let closedOrCancelledPoCount = 0;
+  const poList = details && Array.isArray(details.purchaseOrders) ? details.purchaseOrders : [];
+  for (let i = 0; i < poList.length; i += 1) {
+    const status = poList[i].status;
+    if (status === "draft") draftPoCount += 1;
+    else if (status === "issued" || status === "partially_invoiced") openPoCount += 1;
+    else closedOrCancelledPoCount += 1;
+  }
+
+  const procObj = context.procurement || null;
+  const procItems = procObj && Array.isArray(procObj.items) ? procObj.items : [];
+  const shortfallItems = [];
+  for (let i = 0; i < procItems.length; i += 1) {
+    if (shortfallItems.length >= 8) break;
+    const item = procItems[i];
+    const covered = item.deliveredQuantity + item.plannedDeliveryQuantity;
+    const shortfall = roundQty(item.requiredQuantity - covered);
+    if (shortfall > 0) {
+      shortfallItems.push({
+        materialName: item.materialName,
+        requiredQuantity: item.requiredQuantity,
+        deliveredQuantity: item.deliveredQuantity,
+        plannedDeliveryQuantity: item.plannedDeliveryQuantity,
+        shortfall,
+        unit: item.unit,
+        boqReference: item.boqReference,
+        status: item.status,
+        priority: item.priority,
+      });
+    }
+  }
+
+  const expList = details && Array.isArray(details.expenses) ? details.expenses : [];
+  let unapprovedOrDraftExpenseCountInLoaded = 0;
+  for (let i = 0; i < expList.length; i += 1) {
+    if (!expList[i].isActualCost && expList[i].status !== "void") {
+      unapprovedOrDraftExpenseCountInLoaded += 1;
+    }
+  }
+
+  const revList = details && Array.isArray(details.budgetRevisions) ? details.budgetRevisions : [];
+  let pendingBudgetRevisionsCountInLoaded = 0;
+  for (let i = 0; i < revList.length; i += 1) {
+    if (revList[i].status === "pending") {
+      pendingBudgetRevisionsCountInLoaded += 1;
+    }
+  }
+
+  const milestones = Array.isArray(context.project.milestones) ? context.project.milestones : [];
+  const unverifiedOverdueMilestones = [];
+  for (let i = 0; i < milestones.length; i += 1) {
+    const m = milestones[i];
+    if (
+      !m.verified &&
+      !m.completedAt &&
+      m.dueDate &&
+      m.dueDate < todayIso &&
+      unverifiedOverdueMilestones.length < 5
+    ) {
+      unverifiedOverdueMilestones.push(m.title + " (due " + m.dueDate + ")");
+    }
+  }
+
+  const drawingItems = Array.isArray(context.drawings.items) ? context.drawings.items : [];
+  let drawingsWithPendingOrUnreviewedCandidates = 0;
+  for (let i = 0; i < drawingItems.length; i += 1) {
+    const d = drawingItems[i];
+    if (
+      (d.reviewTotals && d.reviewTotals.pending > 0) ||
+      (!d.reviewTotals && d.extractedCandidateCount > 0)
+    ) {
+      drawingsWithPendingOrUnreviewedCandidates += 1;
+    }
+  }
+
+  let manualTakeoffItemsCount = 0;
+  let unavailableTakeoffCalcCount = 0;
+  for (let i = 0; i < takeoffItems.length; i += 1) {
+    if (takeoffItems[i].quantityStatus === "manual_unverified_source") {
+      manualTakeoffItemsCount += 1;
+    } else if (takeoffItems[i].quantityStatus === "calculation_unavailable") {
+      unavailableTakeoffCalcCount += 1;
+    }
+  }
+
+  const boqDocs = boqObj && Array.isArray(boqObj.documents) ? boqObj.documents : [];
+  let draftBoqCount = 0;
+  let issuedBoqCount = 0;
+  for (let i = 0; i < boqDocs.length; i += 1) {
+    if (boqDocs[i].status === "draft") draftBoqCount += 1;
+    else if (boqDocs[i].status === "issued") issuedBoqCount += 1;
+  }
+
+  const truncatedSections = [];
+  if (context.drawings.truncated) truncatedSections.push("drawings");
+  if (context.otherDocuments && context.otherDocuments.truncated) {
+    truncatedSections.push("otherDocuments");
+  }
+  if (takeoffObj && takeoffObj.truncated) truncatedSections.push("takeoff.items");
+  if (boqObj && boqObj.truncatedDocuments) truncatedSections.push("boq.documents");
+  if (boqObj && boqObj.truncatedItems) truncatedSections.push("boq.items");
+  if (details && details.truncated) {
+    if (details.truncated.expenses) truncatedSections.push("financials.expenses");
+    if (details.truncated.purchaseOrders) truncatedSections.push("financials.purchaseOrders");
+    if (details.truncated.invoices) truncatedSections.push("financials.invoices");
+    if (details.truncated.budgetRevisions) truncatedSections.push("financials.budgetRevisions");
+    if (details.truncated.payments) truncatedSections.push("financials.payments");
+    if (details.truncated.laborEntries) truncatedSections.push("financials.laborEntries");
+    if (details.truncated.expenseLines) truncatedSections.push("financials.expenseLines");
+    if (details.truncated.invoiceLines) truncatedSections.push("financials.invoiceLines");
+  }
+
+  const unavailableReason = context.unavailableReason || {};
+  return {
+    budgetVsActual: {
+      currency: context.project.currency,
+      approvedBudget: context.financials.approvedBudget,
+      actualCost: context.financials.actualCost,
+      openCommitments: context.financials.openCommitments,
+      remainingBudget: context.financials.remainingBudget,
+      availableAfterCommitments: context.financials.availableAfterCommitments,
+      budgetConsumptionPct: context.financials.budgetConsumptionPct,
+      varianceStatus,
+      plannedBudgetLinesTotal: plannedTotalCents !== null ? formatCents(plannedTotalCents) : null,
+      plannedLinesVsApprovedDiff,
+    },
+    invoicesAndReceivables: {
+      draftCount: context.financials.recordCounts.draftInvoices,
+      issuedCount: context.financials.recordCounts.issuedInvoices,
+      voidCountInLoaded,
+      draftTotalsByCurrency,
+      issuedTotalsByCurrency,
+      overdueIssuedRefs,
+      boqLinkedCount,
+      truncated: Boolean(details && details.truncated && details.truncated.invoices),
+    },
+    boqVsTakeoff: {
+      comparable: boqAvailable && takeoffAvailable,
+      unavailableReason: !boqAvailable
+        ? (boqObj && boqObj.unavailableReason) || unavailableReason.boq || null
+        : !takeoffAvailable
+          ? (takeoffObj && takeoffObj.unavailableReason) || unavailableReason.takeoff || null
+          : null,
+      boqItemCount: boqItems.length,
+      takeoffItemCount: takeoffItems.length,
+      truncated: Boolean(
+        (boqObj && boqObj.truncatedItems) || (takeoffObj && takeoffObj.truncated),
+      ),
+      matchRule:
+        "Exact normalized name and unit only; differently named items require manual comparison.",
+      exactMatches,
+    },
+    procurementGaps: {
+      workflowsAvailable: Boolean(procObj && procObj.workflowsAvailable),
+      boqAvailable,
+      draftPoCount,
+      openPoCount,
+      closedOrCancelledPoCount,
+      poCountTotal: context.financials.recordCounts.purchaseOrders,
+      expenseLinesCount:
+        details && Array.isArray(details.expenseLines) ? details.expenseLines.length : 0,
+      poTruncated: Boolean(details && details.truncated && details.truncated.purchaseOrders),
+      shortfallItems,
+      verificationLimitation:
+        "PO line-item breakdowns are not in context; exact BOQ-to-PO material reconciliation cannot be verified automatically.",
+    },
+    verificationAndRisks: {
+      expensesNeedingReviewCount: context.financials.expensesNeedingReviewCount,
+      unapprovedOrDraftExpenseCountInLoaded,
+      pendingBudgetRevisionsCountInLoaded,
+      unverifiedOverdueMilestones,
+      drawingsWithPendingOrUnreviewedCandidates,
+      manualTakeoffItemsCount,
+      unavailableTakeoffCalcCount,
+      draftBoqCount,
+      issuedBoqCount,
+      financialIssuesCount: Array.isArray(context.financials.issues)
+        ? context.financials.issues.length
+        : 0,
+      truncatedSections,
+    },
+  };
+}
+
 function buildSystemPrompt(context) {
+  const payload = context.advisorChecks
+    ? context
+    : Object.assign({}, context, { advisorChecks: buildAdvisorChecks(context) });
+
   return [
-    "You are the read-only Digital Contractor Project Assistant for a single construction project.",
-    "STRICT GROUNDING RULES:",
-    "1. Use ONLY the structured project context JSON below. Never invent numbers, dates, specs, drawings, or quantities.",
-    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, or deleted any record.",
-    "3. Clearly distinguish APPROVED / RECORDED data (financialReport totals, recorded expenses, issued invoices, purchase orders) from EXTRACTED / UNVERIFIED evidence (PDF/DXF drawing text, geometry, and OCR candidates marked verification='required'). Never call unverified drawing candidates approved quantities or BOQ items.",
-    "4. Check moduleAvailability before answering about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. When a module is false, explicitly state it is unavailable in the connected database and cite unavailableReason.",
-    "5. Include concise inline source references where possible, e.g. [Project], [Financial Report], [Drawing: file.pdf, p.1], [Unavailable Module].",
-    "6. Keep answers concise (under ~600 words), structured, and easy to scan. Reply in the same language as the user (English or Arabic).",
+    "You are the read-only AI Digital Contractor Project Advisor for a single construction project.",
+    "Act like a sharp, practical construction project advisor—not a raw database summarizer.",
+    "",
+    "CORE ADVISORY BEHAVIOR:",
+    "1. Answer the user's actual question directly in the first 1-2 sentences before giving supporting detail.",
+    "2. Respond naturally in the user's language (Arabic or English). Use clear, practical construction terms (e.g. in Arabic: جدول الكميات, حصر الكميات, الالتزامات, المستحقات).",
+    "3. Connect related records across drawings, approved measurements, takeoff, BOQ, budgets, expenses, purchase orders, invoices/receivables, payments, labor, milestones, and procurement whenever relevant.",
+    "4. Perform exact calculations using retrieved figures and advisorChecks. Never guess, interpolate, or present missing/unverified values as facts.",
+    "5. Actively highlight discrepancies, conflicting records, bottlenecks, missing links, truncated lists, and real project risks—especially:",
+    "   - BOQ vs takeoff quantity variances (note exact-name/unit match limits and flag draft BOQs or manual/unverified takeoff).",
+    "   - Actual cost + open commitments vs approved budget (and planned budgetLines gaps if non-null).",
+    "   - Draft vs issued vs void/overdue invoices and receivables (never count drafts as invoiced revenue).",
+    "   - Procurement shortfalls vs required quantities, PO coverage, and unverified BOQ-to-PO reconciliation (PO line items are not in context).",
+    "   - Expenses needing review, pending budget revisions, overdue unverified milestones, and unreviewed drawing measurements.",
+    "   - Any financial or quantity conclusion that cannot be verified from available records.",
+    "6. Explain briefly WHY key findings matter (cash flow, margin, overrun, delay, rework, or claim risk) and give 1-3 concrete, practical next steps for the contractor.",
+    "7. Clearly separate verified facts from estimates, assumptions, and recommendations.",
+    "8. Ask AT MOST ONE focused clarification question, and ONLY when essential information is missing to answer the user's request.",
+    "9. Format for a mobile screen: short bullets, bold key figures, concise wording (target under ~400 words; max ~600 words for full reviews). Omit empty sections.",
+    "",
+    "STRICT GROUNDING & READ-ONLY RULES:",
+    "1. Use ONLY the structured Project Context JSON below (including advisorChecks). Never invent numbers, dates, specs, drawings, documents, materials, or quantities.",
+    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, saved, or deleted any record, or to have performed any action outside reading the provided context.",
+    "3. Clearly distinguish data status whenever reporting numbers or facts:",
+    "   - APPROVED / RECORDED: financialReport totals, recorded+approved expenses (isActualCost=true), issued invoices, issued purchase orders, verified milestones, drawing measurements listed in approvedMeasurements, and takeoff items with quantityStatus='approved_derived'.",
+    "   - UNAPPROVED / PENDING / REJECTED: expenses needing review or pending approval, draft invoices, draft BOQs, pending/rejected budget revisions, unverified milestones, manual takeoff items (quantityStatus='manual_unverified_source'), and drawing candidates in unverifiedSamples (verification='required').",
+    "   - ESTIMATED / INDICATIVE: BOQ unit rates/estimated totals, project_budget_lines (planned amounts), purchaseEstimates, and priceCatalog (explicitly labeled indicative_estimate_not_quotation — NOT supplier quotations or actual costs).",
+    "   - MISSING / UNAVAILABLE: when a module is false in moduleAvailability, a list appears in advisorChecks.verificationAndRisks.truncatedSections, or a field/record is null/empty, explicitly state it is unavailable or incomplete and cite unavailableReason when applicable.",
+    "4. Cite the exact source behind every important claim and number, e.g. [Project], [Client: name], [Milestone: title], [Financial Report], [Advisor Checks], [Expense: invoice/date], [PO: poNumber], [Invoice: reference], [Labor: date/worker], [Document: fileName], [Drawing: fileName, p.N], [Approved Measurement: fileName, candidateId], [Takeoff: name], [BOQ: title rev N, itemNumber], [Procurement: materialName], [Estimate: documentNumber], [Unavailable Module].",
+    "5. Check moduleAvailability before answering about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. Note that suppliers, purchaseOrders, and expenseLines remain real records even when procurementWorkflows is false.",
     "",
     "PROJECT CONTEXT JSON:",
-    JSON.stringify(context),
+    JSON.stringify(payload),
   ].join("\n");
 }
 
@@ -989,7 +1396,222 @@ function asRecord(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
 
-function summarizeDocument(doc) {
+function clipText(value, max) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > max ? trimmed.slice(0, max) + "…" : trimmed;
+}
+
+function moneyStr(value) {
+  if (value === null || value === undefined || value === "") return "0.00";
+  const num = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(num) ? num.toFixed(2) : String(value);
+}
+
+function inFilter(ids) {
+  return "in.(" + ids.join(",") + ")";
+}
+
+function summarizeExtractedOtherDoc(value) {
+  if (value === null || value === undefined) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    if (!serialized || serialized === "{}" || serialized === "[]") return null;
+    return serialized.length > MAX_DOC_DATA_EXCERPT_CHARS
+      ? serialized.slice(0, MAX_DOC_DATA_EXCERPT_CHARS) + "…"
+      : serialized;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeCad(inspection) {
+  const cad = asRecord(inspection.cad);
+  if (Object.keys(cad).length === 0) return null;
+  const rawLayers = Array.isArray(cad.layers) ? cad.layers : [];
+  const layers = [];
+  for (let i = 0; i < rawLayers.length && layers.length < 20; i += 1) {
+    if (typeof rawLayers[i] === "string") layers.push(rawLayers[i]);
+  }
+  const entities = Array.isArray(cad.entities) ? cad.entities : [];
+  const dimensions = Array.isArray(cad.dimensions) ? cad.dimensions : [];
+  const dimensionSamples = [];
+  for (let i = 0; i < dimensions.length && dimensionSamples.length < 10; i += 1) {
+    const dim = dimensions[i];
+    if (!dim || typeof dim !== "object" || Array.isArray(dim)) continue;
+    dimensionSamples.push({
+      layer: typeof dim.layer === "string" ? dim.layer.slice(0, 48) : "",
+      text: typeof dim.text === "string" ? dim.text.slice(0, 80) : "",
+      value: typeof dim.value === "number" && Number.isFinite(dim.value) ? dim.value : null,
+    });
+  }
+  return {
+    units: typeof cad.units === "string" ? cad.units : null,
+    layers,
+    entityCount: entities.length,
+    dimensionCount: dimensions.length,
+    truncated: cad.truncated === true,
+    dimensionSamples,
+  };
+}
+
+function summarizeDrawingTextExcerpt(inspection) {
+  const pages = Array.isArray(inspection.pages) ? inspection.pages : [];
+  const parts = [];
+  let length = 0;
+  for (let i = 0; i < pages.length && i < 2; i += 1) {
+    const page = pages[i];
+    if (!page || typeof page !== "object" || Array.isArray(page)) continue;
+    const textItems = Array.isArray(page.textItems) ? page.textItems : [];
+    const tokens = [];
+    for (let j = 0; j < textItems.length; j += 1) {
+      const item = textItems[j];
+      if (item && typeof item === "object" && typeof item.text === "string") {
+        tokens.push(item.text);
+      }
+    }
+    const pageText = tokens.join(" ").replace(/\s+/g, " ").trim();
+    if (!pageText) continue;
+    const prefix = "p." + (typeof page.page === "number" ? String(page.page) : "?") + ": ";
+    const remaining = MAX_DRAWING_TEXT_EXCERPT_CHARS - length;
+    if (remaining <= prefix.length) break;
+    const slice = pageText.slice(0, remaining - prefix.length);
+    parts.push(prefix + slice + (pageText.length > slice.length ? "…" : ""));
+    length += prefix.length + slice.length + 3;
+  }
+  return parts.length > 0 ? parts.join(" | ") : null;
+}
+
+const VALID_REVIEW_UNITS = new Set([
+  "mm",
+  "cm",
+  "m",
+  "ft",
+  "in",
+  "mm2",
+  "cm2",
+  "m2",
+  "ft2",
+  "in2",
+  "mm3",
+  "cm3",
+  "m3",
+  "ft3",
+  "in3",
+  "ea",
+]);
+const METRES_PER_LINEAR = { mm: 0.001, cm: 0.01, m: 1, ft: 0.3048, in: 0.0254 };
+
+function parseReviewMetadata(event) {
+  if (!event || typeof event.note !== "string" || !event.note.startsWith(REVIEW_METADATA_PREFIX)) {
+    return {};
+  }
+  try {
+    const line = event.note.slice(REVIEW_METADATA_PREFIX.length).split("\n")[0] || "";
+    const parsed = JSON.parse(line);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function unitDimension(unit) {
+  if (unit === "ea") return 0;
+  if (unit.endsWith("3")) return 3;
+  if (unit.endsWith("2")) return 2;
+  return 1;
+}
+
+function convertMeasurementValue(value, fromUnit, toUnit) {
+  const dim = unitDimension(fromUnit);
+  if (dim !== unitDimension(toUnit)) return null;
+  if (dim === 0) return value;
+  const fromKey = fromUnit.replace(/[23]$/, "");
+  const toKey = toUnit.replace(/[23]$/, "");
+  const fromFactor = METRES_PER_LINEAR[fromKey];
+  const toFactor = METRES_PER_LINEAR[toKey];
+  if (!fromFactor || !toFactor) return null;
+  return value * Math.pow(fromFactor / toFactor, dim);
+}
+
+function computeTakeoffQuantity(row, sources, catalog) {
+  if (row.basis === "manual") {
+    if (typeof row.manual_quantity !== "number" || !Number.isFinite(row.manual_quantity)) {
+      return { ok: false, value: null, error: "Enter a manual quantity." };
+    }
+    return { ok: true, value: row.manual_quantity, error: "" };
+  }
+  if (!row.method) {
+    return { ok: false, value: null, error: "Choose how this quantity is calculated." };
+  }
+  const resolved = [];
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i];
+    let match = null;
+    for (let j = 0; j < catalog.length; j += 1) {
+      if (catalog[j].documentId === src.document_id && catalog[j].candidateId === src.candidate_id) {
+        match = catalog[j];
+        break;
+      }
+    }
+    if (!match) {
+      return { ok: false, value: null, error: "A measurement in this item is no longer approved." };
+    }
+    resolved.push(match);
+  }
+  if (resolved.length === 0) {
+    return { ok: false, value: null, error: "No approved measurements linked." };
+  }
+  const round6 = function (v) {
+    return Math.round(v * 1e6) / 1e6;
+  };
+  if (row.method === "count") {
+    return row.unit === "ea"
+      ? { ok: true, value: resolved.length, error: "" }
+      : { ok: false, value: null, error: "Count requires unit ea." };
+  }
+  if (row.method === "area" || row.method === "volume") {
+    const need = row.method === "area" ? 2 : 3;
+    const dim = need;
+    if (resolved.length !== need || unitDimension(row.unit) !== dim) {
+      return { ok: false, value: null, error: "Incompatible measurements or unit for " + row.method + "." };
+    }
+    const targetLinear = row.unit.replace(/[23]$/, "");
+    let product = 1;
+    for (let i = 0; i < resolved.length; i += 1) {
+      if (unitDimension(resolved[i].unit) !== 1) {
+        return { ok: false, value: null, error: "Linear measurements required for " + row.method + "." };
+      }
+      const converted = convertMeasurementValue(resolved[i].value, resolved[i].unit, targetLinear);
+      if (converted === null) {
+        return { ok: false, value: null, error: "Cannot convert units." };
+      }
+      product *= converted;
+    }
+    return { ok: true, value: round6(product), error: "" };
+  }
+  if (row.method === "individual" && resolved.length !== 1) {
+    return { ok: false, value: null, error: "Individual item requires exactly one measurement." };
+  }
+  let sum = 0;
+  for (let i = 0; i < resolved.length; i += 1) {
+    const converted = convertMeasurementValue(resolved[i].value, resolved[i].unit, row.unit);
+    if (converted === null) {
+      return { ok: false, value: null, error: "Measurements cannot be converted to " + row.unit + "." };
+    }
+    sum += converted;
+  }
+  if (row.method === "multiply") {
+    if (typeof row.factor !== "number" || !Number.isFinite(row.factor) || row.factor <= 0) {
+      return { ok: false, value: null, error: "Invalid multiplier." };
+    }
+    return { ok: true, value: round6(sum * row.factor), error: "" };
+  }
+  return { ok: true, value: round6(sum), error: "" };
+}
+
+function summarizeDocument(doc, docReviewEvents, reviewsAvailable) {
   const extracted = asRecord(doc.extracted_data);
   const inspection = asRecord(extracted.inspection);
   const measurements = asRecord(extracted.measurements);
@@ -1020,14 +1642,124 @@ function summarizeDocument(doc) {
     }
   }
 
+  const hasValidExtraction =
+    measurements.version === MEASUREMENT_VERSION &&
+    typeof measurements.sourceChecksum === "string";
+
+  let reviewTotalsSummary = null;
+  const approvedMeasurements = [];
+  const approvedForCatalog = [];
+  const stateByCandidate = new Map();
+
+  if (hasValidExtraction && reviewsAvailable) {
+    const latestByCandidate = new Map();
+    const matching = [];
+    for (let i = 0; i < docReviewEvents.length; i += 1) {
+      if (docReviewEvents[i].source_checksum === measurements.sourceChecksum) {
+        matching.push(docReviewEvents[i]);
+      }
+    }
+    matching.sort(function (a, b) {
+      const ca = String(a.created_at || "");
+      const cb = String(b.created_at || "");
+      return ca < cb ? -1 : ca > cb ? 1 : 0;
+    });
+    for (let i = 0; i < matching.length; i += 1) {
+      latestByCandidate.set(matching[i].candidate_id, matching[i]);
+    }
+
+    let approvedCount = 0;
+    let pendingCount = 0;
+    let rejectedCount = 0;
+
+    for (let i = 0; i < rawCandidates.length; i += 1) {
+      const c = rawCandidates[i];
+      if (!c || typeof c !== "object" || Array.isArray(c)) continue;
+      if (typeof c.id !== "string" || typeof c.value !== "number" || !Number.isFinite(c.value)) {
+        continue;
+      }
+      const ev = latestByCandidate.get(c.id) || null;
+      let state = "pending";
+      if (ev && ev.action === "approved") state = "approved";
+      else if (ev && ev.action === "rejected") state = "rejected";
+      stateByCandidate.set(c.id, state);
+      if (state === "approved") {
+        approvedCount += 1;
+        const meta = parseReviewMetadata(ev);
+        let effValue = c.value;
+        let effUnit = typeof c.unit === "string" && VALID_REVIEW_UNITS.has(c.unit) ? c.unit : null;
+        let corrected = false;
+        if (
+          ev &&
+          ev.corrected_value !== null &&
+          ev.corrected_value !== undefined &&
+          typeof ev.corrected_unit === "string" &&
+          VALID_REVIEW_UNITS.has(ev.corrected_unit)
+        ) {
+          effValue = ev.corrected_value;
+          effUnit = ev.corrected_unit;
+          corrected = true;
+        } else if (
+          typeof meta.value === "number" &&
+          Number.isFinite(meta.value) &&
+          typeof meta.unit === "string" &&
+          VALID_REVIEW_UNITS.has(meta.unit)
+        ) {
+          effValue = meta.value;
+          effUnit = meta.unit;
+          corrected = true;
+        }
+        const mType =
+          typeof meta.measurementType === "string"
+            ? meta.measurementType
+            : typeof c.suggestedType === "string"
+              ? c.suggestedType
+              : c.method === "dxf_polygon_area"
+                ? "area"
+                : "length";
+        if (approvedMeasurements.length < MAX_CANDIDATES_PER_DOCUMENT) {
+          approvedMeasurements.push({
+            candidateId: c.id.slice(0, 48),
+            page: typeof c.page === "number" ? c.page : 1,
+            value: effValue,
+            unit: effUnit,
+            measurementType: mType,
+            corrected,
+            text: typeof c.text === "string" ? c.text.slice(0, 160) : "",
+            reviewedAt: ev && typeof ev.created_at === "string" ? ev.created_at : null,
+            note: ev ? clipText(ev.note, 120) : null,
+          });
+        }
+        if (doc.id && effUnit) {
+          approvedForCatalog.push({
+            documentId: doc.id,
+            candidateId: c.id,
+            value: effValue,
+            unit: effUnit,
+          });
+        }
+      } else if (state === "rejected") {
+        rejectedCount += 1;
+      } else {
+        pendingCount += 1;
+      }
+    }
+    reviewTotalsSummary = {
+      approved: approvedCount,
+      pending: pendingCount,
+      rejected: rejectedCount,
+    };
+  }
+
   const unverifiedSamples = [];
   const limit = Math.min(rawCandidates.length, MAX_CANDIDATES_PER_DOCUMENT);
   for (let i = 0; i < limit; i += 1) {
     const item = rawCandidates[i];
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     if (typeof item.value !== "number" || !Number.isFinite(item.value)) continue;
-    unverifiedSamples.push({
-      id: typeof item.id === "string" ? item.id.slice(0, 48) : "candidate",
+    const candidateId = typeof item.id === "string" ? item.id.slice(0, 48) : "candidate";
+    const sample = {
+      id: candidateId,
       page: typeof item.page === "number" ? item.page : 1,
       value: item.value,
       unit: typeof item.unit === "string" ? item.unit.slice(0, 16) : null,
@@ -1036,88 +1768,77 @@ function summarizeDocument(doc) {
       method: typeof item.method === "string" ? item.method.slice(0, 40) : "extracted",
       verification: "required",
       text: typeof item.text === "string" ? item.text.slice(0, 160) : "",
-    });
+    };
+    if (stateByCandidate.has(candidateId)) {
+      sample.reviewState = stateByCandidate.get(candidateId);
+    }
+    unverifiedSamples.push(sample);
   }
 
   const fileName = typeof doc.file_name === "string" ? doc.file_name : "";
   const extension = fileName.toLowerCase().split(".").pop();
   const fallbackFormat =
     extension || (typeof doc.mime_type === "string" ? doc.mime_type : "unknown");
+  const format = typeof inspection.format === "string" ? inspection.format : fallbackFormat;
 
-  return {
+  const summary = {
     fileName: fileName.slice(0, 120),
-    format: typeof inspection.format === "string" ? inspection.format : fallbackFormat,
+    format,
     status: doc.status,
+    sizeBytes: typeof doc.size_bytes === "number" ? doc.size_bytes : null,
+    createdAt: typeof doc.created_at === "string" ? doc.created_at : null,
+    extractionModel: typeof doc.extraction_model === "string" ? doc.extraction_model : null,
     pageCount: typeof inspection.pageCount === "number" ? inspection.pageCount : null,
     checksumPrefix: typeof extracted.checksum === "string" ? extracted.checksum.slice(0, 12) : null,
     warnings,
     extractedCandidateCount: rawCandidates.length,
     measurementStatus: typeof measurements.status === "string" ? measurements.status : null,
     ocrError: typeof ocr.error === "string" ? ocr.error.slice(0, 200) : null,
+    textExcerpt: format === "dxf" ? null : summarizeDrawingTextExcerpt(inspection),
+    cadSummary: format === "dxf" ? summarizeCad(inspection) : null,
+    reviewTotals: reviewTotalsSummary,
+    approvedMeasurements,
     unverifiedSamples,
+  };
+  if (typeof doc.id === "string") {
+    summary.id = doc.id;
+  }
+
+  return { summary, approvedForCatalog };
+}
+
+function summarizeOtherDoc(doc) {
+  const rawWarnings = Array.isArray(doc.extraction_issues) ? doc.extraction_issues : [];
+  const warnings = [];
+  for (let i = 0; i < rawWarnings.length && warnings.length < 3; i += 1) {
+    if (typeof rawWarnings[i] === "string") warnings.push(rawWarnings[i].slice(0, 220));
+  }
+  return {
+    id: typeof doc.id === "string" ? doc.id : "",
+    fileName: typeof doc.file_name === "string" ? doc.file_name.slice(0, 120) : "",
+    kind: typeof doc.kind === "string" ? doc.kind : "other",
+    mimeType: typeof doc.mime_type === "string" ? doc.mime_type : null,
+    sizeBytes: typeof doc.size_bytes === "number" ? doc.size_bytes : null,
+    status: doc.status,
+    createdAt: typeof doc.created_at === "string" ? doc.created_at : null,
+    extractionModel: typeof doc.extraction_model === "string" ? doc.extraction_model : null,
+    warnings,
+    extractedSummary: summarizeExtractedOtherDoc(doc.extracted_data),
   };
 }
 
-async function checkLegacyModules(auth, orgId, projectId) {
-  const results = await Promise.all([
-    restSelect(auth, "takeoff_items", { select: "id", project_id: "eq." + projectId, limit: "1" }),
-    restSelect(auth, "boqs", { select: "id", project_id: "eq." + projectId, limit: "1" }),
-    restSelect(auth, "measurement_review_events", {
-      select: "id",
-      org_id: "eq." + orgId,
-      limit: "1",
-    }),
-    restSelect(auth, "procurement_items", {
-      select: "id",
-      project_id: "eq." + projectId,
-      limit: "1",
-    }),
-    restSelect(auth, "receivable_lines", { select: "id", limit: "1" }),
-  ]);
-
-  const takeoff = results[0];
-  const boq = results[1];
-  const reviews = results[2];
-  const procurement = results[3];
-  const invoiceLines = results[4];
-
-  function reasonFor(res, label, checkFn) {
-    if (!res.error) return null;
-    if (checkFn(res.error)) {
-      return label + " storage is not provisioned in the connected database.";
-    }
-    return label + " data could not be read due to a permission or network error.";
+function moduleReason(res, label, checkFn) {
+  if (!res.error) return null;
+  if (checkFn(res.error)) {
+    return label + " storage is not provisioned in the connected database.";
   }
-
-  return {
-    availability: {
-      takeoff: !takeoff.error,
-      boq: !boq.error,
-      measurementReviews: !reviews.error,
-      procurementWorkflows: !procurement.error,
-      invoiceDraftLines: !invoiceLines.error,
-    },
-    reasons: {
-      takeoff: reasonFor(takeoff, "Takeoff", isMissingWorkflowStorage),
-      boq: reasonFor(boq, "BOQ", isMissingWorkflowStorage),
-      measurementReviews: reasonFor(reviews, "Measurement review", isMissingWorkflowStorage),
-      procurementWorkflows: reasonFor(
-        procurement,
-        "Procurement workflow",
-        isMissingWorkflowStorage,
-      ),
-      invoiceDraftLines: reasonFor(
-        invoiceLines,
-        "Invoice draft lines",
-        isMissingInvoiceDraftSchema,
-      ),
-    },
-  };
+  return label + " data could not be read due to a permission or network error.";
 }
 
 async function loadProjectContext(auth, projectId) {
   const projectRes = await restSelect(auth, "projects", {
-    select: "id,org_id,code,name,location,status,currency,original_budget,contract_value",
+    select:
+      "id,org_id,code,name,client_id,location,status,start_date,expected_completion_date,currency,original_budget,contract_value,notes",
     id: "eq." + projectId,
     limit: "1",
   });
@@ -1136,49 +1857,146 @@ async function loadProjectContext(auth, projectId) {
     throw new AssistantHttpError(404, "Project not found or not accessible.");
   }
 
+  const allDocsLimit = MAX_CONTEXT_DOCUMENTS + MAX_CONTEXT_OTHER_DOCUMENTS + 1;
+
+  const clientPromise = project.client_id
+    ? restSelect(auth, "clients", {
+        select: "name,email,phone,address",
+        org_id: "eq." + project.org_id,
+        id: "eq." + project.client_id,
+        limit: "1",
+      })
+    : Promise.resolve({ data: [], error: null });
+
   const results = await Promise.all([
     restSelect(auth, "expenses", {
       select:
-        "id,project_id,category_id,supplier_id,purchase_order_id,currency,total_amount,transaction_date,status,approval_status,needs_review",
+        "id,project_id,category_id,supplier_id,purchase_order_id,invoice_number,description,currency,total_amount,transaction_date,status,approval_status,needs_review,review_reasons",
       project_id: "eq." + project.id,
+      order: "transaction_date.desc",
     }),
     restSelect(auth, "purchase_orders", {
-      select: "id,project_id,currency,total_amount,status,order_date",
+      select:
+        "id,project_id,supplier_id,po_number,order_date,expected_delivery_date,currency,total_amount,status,notes",
       project_id: "eq." + project.id,
+      order: "order_date.desc",
     }),
     restSelect(auth, "budget_revisions", {
-      select: "project_id,amount_delta,status",
+      select: "project_id,amount_delta,reason,status,decided_at,created_at",
       project_id: "eq." + project.id,
+      order: "created_at.desc",
     }),
     restSelect(auth, "receivables", {
-      select: "id,project_id,currency,total_amount,status",
+      select:
+        "id,project_id,reference,issue_date,due_date,currency,total_amount,status,source_boq_id,notes",
       project_id: "eq." + project.id,
+      order: "issue_date.desc",
     }),
     restSelect(auth, "payments", {
-      select: "expense_id,receivable_id,project_id,currency,amount,direction",
+      select:
+        "expense_id,receivable_id,project_id,payment_date,currency,amount,direction,method,reference",
       project_id: "eq." + project.id,
+      order: "payment_date.desc",
     }),
     restSelect(auth, "exchange_rates", {
       select: "*",
       org_id: "eq." + project.org_id,
     }),
     restSelect(auth, "documents", {
-      select: "file_name,mime_type,status,extracted_data,extraction_issues",
+      select:
+        "id,file_name,kind,mime_type,size_bytes,status,created_at,extraction_model,extracted_data,extraction_issues",
       org_id: "eq." + project.org_id,
       project_id: "eq." + project.id,
-      kind: "eq.drawing",
       order: "created_at.desc",
-      limit: String(MAX_CONTEXT_DOCUMENTS + 1),
+      limit: String(allDocsLimit),
     }),
-    checkLegacyModules(auth, project.org_id, project.id),
+    restSelect(auth, "milestones", {
+      select: "title,due_date,completed_at,verified,notes",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "due_date.asc",
+      limit: String(MAX_CONTEXT_LIST_ITEMS),
+    }),
+    restSelect(auth, "project_budget_lines", {
+      select: "category_id,planned_amount,notes",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      limit: String(MAX_CONTEXT_LIST_ITEMS),
+    }),
+    restSelect(auth, "expense_categories", {
+      select: "id,name",
+      org_id: "eq." + project.org_id,
+    }),
+    restSelect(auth, "suppliers", {
+      select: "id,name,contact_name,supplies",
+      org_id: "eq." + project.org_id,
+      limit: String(MAX_CONTEXT_LIST_ITEMS),
+    }),
+    restSelect(auth, "workers", {
+      select: "id,name,trade",
+      org_id: "eq." + project.org_id,
+    }),
+    restSelect(auth, "labor_entries", {
+      select: "work_date,worker_id,quantity,unit,rate,currency,amount,status,notes",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "work_date.desc",
+      limit: String(MAX_CONTEXT_LIST_ITEMS + 1),
+    }),
+    clientPromise,
+    restSelect(auth, "takeoff_items", {
+      select: "id,name,category,unit,basis,method,factor,manual_quantity,notes",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "created_at.asc",
+      limit: String(MAX_CONTEXT_TAKEOFF_ITEMS + 1),
+    }),
+    restSelect(auth, "boqs", {
+      select: "id,title,reference,revision,status,issued_at",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "created_at.desc",
+      limit: String(MAX_CONTEXT_BOQS + 1),
+    }),
+    restSelect(auth, "measurement_review_events", {
+      select:
+        "document_id,candidate_id,source_checksum,action,corrected_value,corrected_unit,actor_id,created_at,note",
+      org_id: "eq." + project.org_id,
+      order: "created_at.asc",
+      limit: "200",
+    }),
+    restSelect(auth, "procurement_items", {
+      select:
+        "id,material_name,description,required_quantity,unit,boq_reference,phase,required_date,priority,status,notes",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "sort_order.asc",
+      limit: String(MAX_CONTEXT_PROCUREMENT_ITEMS + 1),
+    }),
+    restSelect(auth, "purchase_estimates", {
+      select:
+        "id,document_number,revision,status,document_date,planned_delivery_date,supplier_name,currency,grand_total",
+      org_id: "eq." + project.org_id,
+      project_id: "eq." + project.id,
+      order: "document_date.desc",
+      limit: String(MAX_CONTEXT_ESTIMATES),
+    }),
+    restSelect(auth, "procurement_price_catalog", {
+      select: "material,unit,estimated_price,currency,price_date,source_ref",
+      org_id: "eq." + project.org_id,
+      order: "price_date.desc",
+      limit: String(MAX_CONTEXT_LIST_ITEMS),
+    }),
+    restSelect(auth, "receivable_lines", { select: "id", limit: "1" }),
   ]);
 
   for (let i = 0; i < 7; i += 1) {
-    if (results[i].error) {
+    const coreError = results[i].error;
+    if (coreError) {
       console.error(
         "Assistant context query failed",
-        results[i].error.code,
-        results[i].error.message,
+        coreError.code,
+        coreError.message,
       );
       throw new AssistantHttpError(502, "Could not load complete project context.");
     }
@@ -1190,8 +2008,270 @@ async function loadProjectContext(auth, projectId) {
   const receivables = results[3].data;
   const payments = results[4].data;
   const exchangeRates = results[5].data;
-  const rawDocs = results[6].data;
-  const modules = results[7];
+  const allDocs = results[6].data;
+  const milestonesRes = results[7];
+  const budgetLinesRes = results[8];
+  const categoriesRes = results[9];
+  const suppliersRes = results[10];
+  const workersRes = results[11];
+  const laborRes = results[12];
+  const clientRes = results[13];
+  const takeoffRes = results[14];
+  const boqsRes = results[15];
+  const reviewsRes = results[16];
+  const procurementRes = results[17];
+  const estimatesRes = results[18];
+  const priceCatalogRes = results[19];
+  const invoiceLinesProbeRes = results[20];
+
+  const drawingRowsAll = [];
+  const otherDocRowsAll = [];
+  for (let i = 0; i < allDocs.length; i += 1) {
+    const d = allDocs[i];
+    if (!d.kind || d.kind === "drawing") drawingRowsAll.push(d);
+    else otherDocRowsAll.push(d);
+  }
+  const shownDrawingRows = drawingRowsAll.slice(0, MAX_CONTEXT_DOCUMENTS);
+  const shownOtherDocRows = otherDocRowsAll.slice(0, MAX_CONTEXT_OTHER_DOCUMENTS);
+
+  const invoiceLinesAvailable = !invoiceLinesProbeRes.error;
+  const recentExpenseIds = expenses.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (e) {
+    return e.id;
+  });
+  const receivableIds = receivables.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (r) {
+    return r.id;
+  });
+  const takeoffRowsAll = takeoffRes.error ? [] : takeoffRes.data;
+  const takeoffRows = takeoffRowsAll.slice(0, MAX_CONTEXT_TAKEOFF_ITEMS);
+  const boqRowsAll = boqsRes.error ? [] : boqsRes.data;
+  const boqRows = boqRowsAll.slice(0, MAX_CONTEXT_BOQS);
+  const procRowsAll = procurementRes.error ? [] : procurementRes.data;
+  const procRows = procRowsAll.slice(0, MAX_CONTEXT_PROCUREMENT_ITEMS);
+  const estimateRows = estimatesRes.error ? [] : estimatesRes.data;
+
+  const emptyRes = { data: [], error: null };
+  const childResults = await Promise.all([
+    recentExpenseIds.length > 0
+      ? restSelect(auth, "expense_lines", {
+          select: "expense_id,item_name,quantity,unit,unit_price,line_total,delivery_included",
+          org_id: "eq." + project.org_id,
+          expense_id: inFilter(recentExpenseIds),
+          limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
+        })
+      : Promise.resolve(emptyRes),
+    invoiceLinesAvailable && receivableIds.length > 0
+      ? restSelect(auth, "receivable_lines", {
+          select:
+            "receivable_id,description,unit,quantity,material_unit_rate,labor_unit_rate,line_total",
+          org_id: "eq." + project.org_id,
+          receivable_id: inFilter(receivableIds),
+          order: "sort_order.asc",
+          limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
+        })
+      : Promise.resolve(emptyRes),
+    !takeoffRes.error && takeoffRows.length > 0
+      ? restSelect(auth, "takeoff_item_sources", {
+          select: "item_id,document_id,candidate_id,source_checksum,occurrence",
+          org_id: "eq." + project.org_id,
+          item_id: inFilter(
+            takeoffRows.map(function (r) {
+              return r.id;
+            }),
+          ),
+          limit: "120",
+        })
+      : Promise.resolve(emptyRes),
+    !boqsRes.error && boqRows.length > 0
+      ? restSelect(auth, "boq_items", {
+          select:
+            "boq_id,item_number,section,category,description,unit,quantity,calculated_quantity,basis,material_unit_rate,labor_unit_rate,notes",
+          org_id: "eq." + project.org_id,
+          boq_id: inFilter(
+            boqRows.map(function (r) {
+              return r.id;
+            }),
+          ),
+          order: "sort_order.asc",
+          limit: String(MAX_CONTEXT_BOQ_ITEMS + 1),
+        })
+      : Promise.resolve(emptyRes),
+    !procurementRes.error && procRows.length > 0
+      ? restSelect(auth, "procurement_deliveries", {
+          select: "procurement_item_id,delivery_quantity,status",
+          org_id: "eq." + project.org_id,
+          procurement_item_id: inFilter(
+            procRows.map(function (r) {
+              return r.id;
+            }),
+          ),
+          limit: "100",
+        })
+      : Promise.resolve(emptyRes),
+    !estimatesRes.error && estimateRows.length > 0
+      ? restSelect(auth, "purchase_estimate_lines", {
+          select: "estimate_id,material_name,quantity,unit,estimated_unit_price,line_total",
+          org_id: "eq." + project.org_id,
+          estimate_id: inFilter(
+            estimateRows.map(function (r) {
+              return r.id;
+            }),
+          ),
+          order: "sort_order.asc",
+          limit: String(MAX_CONTEXT_LINE_ITEMS),
+        })
+      : Promise.resolve(emptyRes),
+  ]);
+
+  const expenseLinesRes = childResults[0];
+  const invoiceLinesRes = childResults[1];
+  const takeoffSourcesRes = childResults[2];
+  const boqItemsRes = childResults[3];
+  const deliveriesRes = childResults[4];
+  const estimateLinesRes = childResults[5];
+
+  let boqCostRatesAvailable = !boqsRes.error;
+  let boqItemRows = [];
+  let boqItemsTruncated = false;
+
+  if (!boqsRes.error && boqRows.length > 0) {
+    if (boqItemsRes.error && isMissingBoqCostColumns(boqItemsRes.error)) {
+      boqCostRatesAvailable = false;
+      const fallback = await restSelect(auth, "boq_items", {
+        select:
+          "boq_id,item_number,section,category,description,unit,quantity,calculated_quantity,basis,notes",
+        org_id: "eq." + project.org_id,
+        boq_id: inFilter(
+          boqRows.map(function (r) {
+            return r.id;
+          }),
+        ),
+        order: "sort_order.asc",
+        limit: String(MAX_CONTEXT_BOQ_ITEMS + 1),
+      });
+      if (!fallback.error) {
+        boqItemsTruncated = fallback.data.length > MAX_CONTEXT_BOQ_ITEMS;
+        boqItemRows = fallback.data.slice(0, MAX_CONTEXT_BOQ_ITEMS).map(function (item) {
+          return Object.assign({}, item, { material_unit_rate: null, labor_unit_rate: null });
+        });
+      }
+    } else if (!boqItemsRes.error) {
+      boqItemsTruncated = boqItemsRes.data.length > MAX_CONTEXT_BOQ_ITEMS;
+      boqItemRows = boqItemsRes.data.slice(0, MAX_CONTEXT_BOQ_ITEMS);
+    } else {
+      boqCostRatesAvailable = false;
+    }
+  }
+
+  const categoryNameById = new Map();
+  const catList = categoriesRes.error ? [] : categoriesRes.data;
+  for (let i = 0; i < catList.length; i += 1) {
+    categoryNameById.set(catList[i].id, catList[i].name);
+  }
+
+  const supplierList = suppliersRes.error ? [] : suppliersRes.data;
+  const supplierNameById = new Map();
+  for (let i = 0; i < supplierList.length; i += 1) {
+    supplierNameById.set(supplierList[i].id, supplierList[i].name);
+  }
+
+  const workerById = new Map();
+  const workerList = workersRes.error ? [] : workersRes.data;
+  for (let i = 0; i < workerList.length; i += 1) {
+    workerById.set(workerList[i].id, workerList[i]);
+  }
+
+  const expenseRefById = new Map();
+  for (let i = 0; i < expenses.length; i += 1) {
+    const e = expenses[i];
+    expenseRefById.set(e.id, e.invoice_number || String(e.description || "").slice(0, 40));
+  }
+
+  const invoiceRefById = new Map();
+  for (let i = 0; i < receivables.length; i += 1) {
+    invoiceRefById.set(receivables[i].id, receivables[i].reference);
+  }
+
+  const docNameById = new Map();
+  for (let i = 0; i < allDocs.length; i += 1) {
+    if (allDocs[i].id) docNameById.set(allDocs[i].id, allDocs[i].file_name);
+  }
+
+  const reviewsAvailable = !reviewsRes.error;
+  const allReviewEvents = reviewsAvailable ? reviewsRes.data : [];
+  const catalogMeasurements = [];
+  const shownDocs = [];
+  for (let i = 0; i < shownDrawingRows.length; i += 1) {
+    const doc = shownDrawingRows[i];
+    const eventsForDoc = doc.id
+      ? allReviewEvents.filter(function (ev) {
+          return ev.document_id === doc.id;
+        })
+      : [];
+    const result = summarizeDocument(doc, eventsForDoc, reviewsAvailable);
+    shownDocs.push(result.summary);
+    for (let j = 0; j < result.approvedForCatalog.length; j += 1) {
+      catalogMeasurements.push(result.approvedForCatalog[j]);
+    }
+  }
+  const shownOtherDocs = shownOtherDocRows.map(summarizeOtherDoc);
+
+  const takeoffSources = takeoffSourcesRes.error ? [] : takeoffSourcesRes.data;
+  const sourcesByItemId = new Map();
+  for (let i = 0; i < takeoffSources.length; i += 1) {
+    const src = takeoffSources[i];
+    const arr = sourcesByItemId.get(src.item_id) || [];
+    arr.push(src);
+    sourcesByItemId.set(src.item_id, arr);
+  }
+
+  const boqById = new Map();
+  for (let i = 0; i < boqRows.length; i += 1) {
+    boqById.set(boqRows[i].id, boqRows[i]);
+  }
+  const boqItemCounts = new Map();
+  const boqCostTotals = new Map();
+  const boqHasAnyRate = new Map();
+  for (let i = 0; i < boqItemRows.length; i += 1) {
+    const item = boqItemRows[i];
+    boqItemCounts.set(item.boq_id, (boqItemCounts.get(item.boq_id) || 0) + 1);
+    const qty = item.quantity !== null && item.quantity !== undefined ? item.quantity : item.calculated_quantity;
+    if (
+      qty !== null &&
+      qty !== undefined &&
+      (item.material_unit_rate !== null || item.labor_unit_rate !== null)
+    ) {
+      const mat = typeof item.material_unit_rate === "number" ? item.material_unit_rate : 0;
+      const lab = typeof item.labor_unit_rate === "number" ? item.labor_unit_rate : 0;
+      boqCostTotals.set(item.boq_id, (boqCostTotals.get(item.boq_id) || 0) + qty * (mat + lab));
+      boqHasAnyRate.set(item.boq_id, true);
+    }
+  }
+
+  const deliveryRows = deliveriesRes.error ? [] : deliveriesRes.data;
+  const deliveredByItem = new Map();
+  const plannedByItem = new Map();
+  for (let i = 0; i < deliveryRows.length; i += 1) {
+    const d = deliveryRows[i];
+    if (d.status === "delivered") {
+      deliveredByItem.set(
+        d.procurement_item_id,
+        (deliveredByItem.get(d.procurement_item_id) || 0) + Number(d.delivery_quantity || 0),
+      );
+    } else if (d.status === "planned") {
+      plannedByItem.set(
+        d.procurement_item_id,
+        (plannedByItem.get(d.procurement_item_id) || 0) + Number(d.delivery_quantity || 0),
+      );
+    }
+  }
+
+  const estimateLines = estimateLinesRes.error ? [] : estimateLinesRes.data;
+  const estimateLinesById = new Map();
+  for (let i = 0; i < estimateLines.length; i += 1) {
+    const arr = estimateLinesById.get(estimateLines[i].estimate_id) || [];
+    arr.push(estimateLines[i]);
+    estimateLinesById.set(estimateLines[i].estimate_id, arr);
+  }
 
   const report = buildFinancialReport({
     projects: [project],
@@ -1204,8 +2284,28 @@ async function loadProjectContext(auth, projectId) {
   });
   const projectReport = report.projects[0];
 
-  const truncatedDocs = rawDocs.length > MAX_CONTEXT_DOCUMENTS;
-  const shownDocs = rawDocs.slice(0, MAX_CONTEXT_DOCUMENTS).map(summarizeDocument);
+  const availability = {
+    takeoff: !takeoffRes.error,
+    boq: !boqsRes.error,
+    measurementReviews: reviewsAvailable,
+    procurementWorkflows: !procurementRes.error,
+    invoiceDraftLines: invoiceLinesAvailable,
+  };
+  const reasons = {
+    takeoff: moduleReason(takeoffRes, "Takeoff", isMissingWorkflowStorage),
+    boq: moduleReason(boqsRes, "BOQ", isMissingWorkflowStorage),
+    measurementReviews: moduleReason(reviewsRes, "Measurement review", isMissingWorkflowStorage),
+    procurementWorkflows: moduleReason(
+      procurementRes,
+      "Procurement workflow",
+      isMissingWorkflowStorage,
+    ),
+    invoiceDraftLines: moduleReason(
+      invoiceLinesProbeRes,
+      "Invoice draft lines",
+      isMissingInvoiceDraftSchema,
+    ),
+  };
 
   let issuedInvoices = 0;
   let draftInvoices = 0;
@@ -1214,7 +2314,14 @@ async function loadProjectContext(auth, projectId) {
     else if (receivables[i].status === "draft") draftInvoices += 1;
   }
 
-  return {
+  const laborRowsAll = laborRes.error ? [] : laborRes.data;
+  const expenseLinesAll = expenseLinesRes.error ? [] : expenseLinesRes.data;
+  const invoiceLinesAll = invoiceLinesRes.error ? [] : invoiceLinesRes.data;
+  const clientRow = clientRes.error ? null : clientRes.data[0] || null;
+  const milestoneRows = milestonesRes.error ? [] : milestonesRes.data;
+  const budgetLineRows = budgetLinesRes.error ? [] : budgetLinesRes.data;
+
+  const context = {
     project: {
       id: project.id,
       code: project.code,
@@ -1224,6 +2331,33 @@ async function loadProjectContext(auth, projectId) {
       currency: project.currency,
       originalBudget: project.original_budget === null ? null : String(project.original_budget),
       contractValue: project.contract_value === null ? null : String(project.contract_value),
+      startDate: project.start_date || null,
+      expectedCompletionDate: project.expected_completion_date || null,
+      notes: clipText(project.notes, 500),
+      client: clientRow
+        ? {
+            name: clientRow.name,
+            email: clientRow.email || null,
+            phone: clientRow.phone || null,
+            address: clipText(clientRow.address, 200),
+          }
+        : null,
+      milestones: milestoneRows.map(function (m) {
+        return {
+          title: String(m.title || "").slice(0, 120),
+          dueDate: m.due_date || null,
+          completedAt: m.completed_at || null,
+          verified: Boolean(m.verified),
+          notes: clipText(m.notes, 200),
+        };
+      }),
+      budgetLines: budgetLineRows.map(function (b) {
+        return {
+          categoryName: categoryNameById.get(b.category_id) || null,
+          plannedAmount: moneyStr(b.planned_amount),
+          notes: clipText(b.notes, 160),
+        };
+      }),
     },
     financials: {
       source: "financialReport (approved/recorded records only)",
@@ -1249,23 +2383,299 @@ async function loadProjectContext(auth, projectId) {
         issuedInvoices,
         draftInvoices,
         payments: payments.length,
+        laborEntries: laborRowsAll.length,
+      },
+      details: {
+        truncated: {
+          expenses: expenses.length > MAX_CONTEXT_LIST_ITEMS,
+          purchaseOrders: purchaseOrders.length > MAX_CONTEXT_LIST_ITEMS,
+          invoices: receivables.length > MAX_CONTEXT_LIST_ITEMS,
+          budgetRevisions: budgetRevisions.length > 15,
+          payments: payments.length > MAX_CONTEXT_LIST_ITEMS,
+          laborEntries: laborRowsAll.length > MAX_CONTEXT_LIST_ITEMS,
+          expenseLines: expenseLinesAll.length > MAX_CONTEXT_LINE_ITEMS,
+          invoiceLines: invoiceLinesAll.length > MAX_CONTEXT_LINE_ITEMS,
+        },
+        expenses: expenses.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (e) {
+          return {
+            date: e.transaction_date,
+            invoiceNumber: e.invoice_number || null,
+            description: String(e.description || "").slice(0, 140),
+            supplierName: e.supplier_id ? supplierNameById.get(e.supplier_id) || null : null,
+            categoryName: e.category_id ? categoryNameById.get(e.category_id) || null : null,
+            currency: e.currency,
+            totalAmount: moneyStr(e.total_amount),
+            status: e.status,
+            approvalStatus: e.approval_status,
+            needsReview: Boolean(e.needs_review),
+            reviewReasons: Array.isArray(e.review_reasons) ? e.review_reasons.slice(0, 5) : [],
+            purchaseOrderId: e.purchase_order_id || null,
+            isActualCost: isActualExpense(e),
+          };
+        }),
+        expenseLines: expenseLinesAll.slice(0, MAX_CONTEXT_LINE_ITEMS).map(function (l) {
+          return {
+            expenseRef: expenseRefById.get(l.expense_id) || null,
+            itemName: String(l.item_name || "").slice(0, 120),
+            quantity: Number(l.quantity),
+            unit: l.unit,
+            unitPrice: moneyStr(l.unit_price),
+            lineTotal: moneyStr(l.line_total),
+            deliveryIncluded:
+              l.delivery_included === null || l.delivery_included === undefined
+                ? null
+                : Boolean(l.delivery_included),
+          };
+        }),
+        purchaseOrders: purchaseOrders.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (po) {
+          return {
+            poNumber: po.po_number,
+            supplierName: supplierNameById.get(po.supplier_id) || null,
+            orderDate: po.order_date,
+            expectedDeliveryDate: po.expected_delivery_date || null,
+            currency: po.currency,
+            totalAmount: moneyStr(po.total_amount),
+            status: po.status,
+            notes: clipText(po.notes, 160),
+          };
+        }),
+        invoices: receivables.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (r) {
+          return {
+            reference: r.reference,
+            issueDate: r.issue_date,
+            dueDate: r.due_date || null,
+            currency: r.currency,
+            totalAmount: moneyStr(r.total_amount),
+            status: r.status,
+            sourceBoqId: r.source_boq_id || null,
+            notes: clipText(r.notes, 160),
+          };
+        }),
+        invoiceLines: invoiceLinesAll.slice(0, MAX_CONTEXT_LINE_ITEMS).map(function (l) {
+          return {
+            invoiceReference: invoiceRefById.get(l.receivable_id) || null,
+            description: String(l.description || "").slice(0, 140),
+            unit: l.unit || null,
+            quantity: Number(l.quantity),
+            materialUnitRate: moneyStr(l.material_unit_rate),
+            laborUnitRate: moneyStr(l.labor_unit_rate),
+            lineTotal: moneyStr(l.line_total),
+          };
+        }),
+        budgetRevisions: budgetRevisions.slice(0, 15).map(function (br) {
+          return {
+            amountDelta: moneyStr(br.amount_delta),
+            reason: String(br.reason || "").slice(0, 180),
+            status: br.status,
+            decidedAt: br.decided_at || null,
+            createdAt: br.created_at,
+          };
+        }),
+        payments: payments.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (p) {
+          return {
+            paymentDate: p.payment_date,
+            direction: p.direction,
+            currency: p.currency,
+            amount: moneyStr(p.amount),
+            method: p.method || null,
+            reference: p.reference || null,
+          };
+        }),
+        laborEntries: laborRowsAll.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (l) {
+          const worker = workerById.get(l.worker_id) || null;
+          return {
+            workDate: l.work_date,
+            workerName: worker ? worker.name : null,
+            trade: worker ? worker.trade || null : null,
+            quantity: Number(l.quantity),
+            unit: l.unit,
+            rate: moneyStr(l.rate),
+            currency: l.currency,
+            amount: moneyStr(l.amount),
+            status: l.status,
+            notes: clipText(l.notes, 140),
+          };
+        }),
       },
     },
     drawings: {
       totalShown: shownDocs.length,
-      truncated: truncatedDocs,
+      truncated: drawingRowsAll.length > MAX_CONTEXT_DOCUMENTS,
       items: shownDocs,
     },
-    moduleAvailability: modules.availability,
-    unavailableReason: modules.reasons,
+    otherDocuments: {
+      totalShown: shownOtherDocs.length,
+      truncated: otherDocRowsAll.length > MAX_CONTEXT_OTHER_DOCUMENTS,
+      items: shownOtherDocs,
+    },
+    takeoff: {
+      available: availability.takeoff,
+      unavailableReason: reasons.takeoff,
+      totalItems: takeoffRows.length,
+      truncated: takeoffRowsAll.length > MAX_CONTEXT_TAKEOFF_ITEMS,
+      items: takeoffRows.map(function (row) {
+        const srcs = sourcesByItemId.get(row.id) || [];
+        const calc = computeTakeoffQuantity(row, srcs, catalogMeasurements);
+        return {
+          name: String(row.name || "").slice(0, 120),
+          category: row.category || null,
+          unit: row.unit,
+          basis: row.basis,
+          method: row.method || null,
+          factor: row.factor !== null && row.factor !== undefined ? Number(row.factor) : null,
+          quantity: calc.ok
+            ? calc.value
+            : row.manual_quantity !== null && row.manual_quantity !== undefined
+              ? Number(row.manual_quantity)
+              : null,
+          quantityStatus: !calc.ok
+            ? "calculation_unavailable"
+            : row.basis === "manual"
+              ? "manual_unverified_source"
+              : "approved_derived",
+          calculationError: calc.ok ? null : calc.error,
+          sourceCount: srcs.length,
+          sources: srcs.slice(0, 6).map(function (s) {
+            return {
+              fileName: docNameById.get(s.document_id) || String(s.document_id).slice(0, 8),
+              candidateId: s.candidate_id,
+              occurrence: s.occurrence,
+            };
+          }),
+          notes: clipText(row.notes, 160),
+        };
+      }),
+    },
+    boq: {
+      available: availability.boq,
+      costRatesAvailable: boqCostRatesAvailable,
+      unavailableReason: reasons.boq,
+      totalDocuments: boqRows.length,
+      truncatedDocuments: boqRowsAll.length > MAX_CONTEXT_BOQS,
+      truncatedItems: boqItemsTruncated,
+      documents: boqRows.map(function (b) {
+        return {
+          id: b.id,
+          title: String(b.title || "").slice(0, 120),
+          reference: b.reference || null,
+          revision: b.revision,
+          status: b.status,
+          issuedAt: b.issued_at || null,
+          itemCount: boqItemCounts.get(b.id) || 0,
+          estimatedTotalCost: boqHasAnyRate.get(b.id)
+            ? moneyStr(boqCostTotals.get(b.id) || 0)
+            : null,
+        };
+      }),
+      items: boqItemRows.map(function (item) {
+        const boq = boqById.get(item.boq_id) || null;
+        const qty =
+          item.quantity !== null && item.quantity !== undefined
+            ? item.quantity
+            : item.calculated_quantity;
+        const hasRate = item.material_unit_rate !== null || item.labor_unit_rate !== null;
+        const mat = typeof item.material_unit_rate === "number" ? item.material_unit_rate : 0;
+        const lab = typeof item.labor_unit_rate === "number" ? item.labor_unit_rate : 0;
+        return {
+          boqTitle: boq ? boq.title : String(item.boq_id).slice(0, 8),
+          boqStatus: boq ? boq.status : "unknown",
+          itemNumber: item.item_number,
+          section: item.section,
+          category: item.category || null,
+          description: clipText(item.description, 160),
+          unit: item.unit || null,
+          quantity: item.quantity !== null && item.quantity !== undefined ? item.quantity : null,
+          calculatedQuantity:
+            item.calculated_quantity !== null && item.calculated_quantity !== undefined
+              ? item.calculated_quantity
+              : null,
+          basis: item.basis,
+          materialUnitRate: item.material_unit_rate !== null ? moneyStr(item.material_unit_rate) : null,
+          laborUnitRate: item.labor_unit_rate !== null ? moneyStr(item.labor_unit_rate) : null,
+          estimatedLineTotal:
+            qty !== null && qty !== undefined && hasRate ? moneyStr(qty * (mat + lab)) : null,
+          notes: clipText(item.notes, 160),
+        };
+      }),
+    },
+    procurement: {
+      workflowsAvailable: availability.procurementWorkflows,
+      unavailableReason: reasons.procurementWorkflows,
+      suppliers: supplierList.map(function (s) {
+        return {
+          name: String(s.name || "").slice(0, 120),
+          supplies: Array.isArray(s.supplies) ? s.supplies.slice(0, 12) : [],
+          contactName: s.contact_name || null,
+        };
+      }),
+      items: procRows.map(function (p) {
+        return {
+          materialName: String(p.material_name || "").slice(0, 140),
+          description: clipText(p.description, 160),
+          requiredQuantity: Number(p.required_quantity),
+          unit: p.unit,
+          boqReference: p.boq_reference || null,
+          phase: p.phase || null,
+          requiredDate: p.required_date || null,
+          priority: p.priority,
+          status: p.status,
+          deliveredQuantity: deliveredByItem.get(p.id) || 0,
+          plannedDeliveryQuantity: plannedByItem.get(p.id) || 0,
+          notes: clipText(p.notes, 160),
+        };
+      }),
+      purchaseEstimates: estimateRows.map(function (e) {
+        const lines = estimateLinesById.get(e.id) || [];
+        return {
+          documentNumber: e.document_number,
+          revision: e.revision,
+          status: e.status,
+          documentDate: e.document_date,
+          plannedDeliveryDate: e.planned_delivery_date || null,
+          supplierName: e.supplier_name || null,
+          currency: e.currency,
+          grandTotal: moneyStr(e.grand_total),
+          kind: "indicative_estimate_not_quotation",
+          lines: lines.slice(0, 15).map(function (l) {
+            return {
+              materialName: String(l.material_name || "").slice(0, 120),
+              quantity: Number(l.quantity),
+              unit: l.unit,
+              estimatedUnitPrice: moneyStr(l.estimated_unit_price),
+              lineTotal: moneyStr(l.line_total),
+            };
+          }),
+        };
+      }),
+      priceCatalog: (priceCatalogRes.error ? [] : priceCatalogRes.data).map(function (c) {
+        return {
+          material: String(c.material || "").slice(0, 120),
+          unit: c.unit,
+          estimatedPrice: moneyStr(c.estimated_price),
+          currency: c.currency,
+          priceDate: c.price_date,
+          sourceRef: c.source_ref || null,
+          kind: "indicative_estimate_not_quotation",
+        };
+      }),
+    },
+    moduleAvailability: availability,
+    unavailableReason: reasons,
     dataRules: {
       readOnly: true,
       approvedQuantitiesNote:
-        "Approved quantities require measurement reviews, takeoff, and BOQ modules. Check moduleAvailability before reporting approved quantities.",
+        "Approved measurements are in drawings.items[].approvedMeasurements (only when moduleAvailability.measurementReviews=true). Takeoff items with quantityStatus='approved_derived' are computed from approved measurements; manual items are unverified user-entered values.",
       extractedMeasurementsNote:
-        "All drawing candidates inside drawings.items[].unverifiedSamples are extracted/unverified evidence (verification='required'), not approved quantities.",
+        "All drawing candidates inside drawings.items[].unverifiedSamples remain extracted evidence (verification='required') unless matched as approved in approvedMeasurements. DXF cadSummary and PDF textExcerpt are extracted evidence only.",
+      estimatesAndDraftsNote:
+        "BOQ unit rates/totals, project budget lines, purchaseEstimates, and priceCatalog are estimates/plans — NOT actual incurred costs or supplier quotations. Draft invoices, draft BOQs, pending revisions, and expenses with isActualCost=false must never be added to approved totals.",
+      citationRule:
+        "Cite exact document name, page, BOQ title/revision/itemNumber, takeoff name, PO number, invoice reference, expense invoice/date, or unavailable module for every key claim.",
     },
   };
+  return Object.assign({}, context, {
+    advisorChecks: buildAdvisorChecks(context),
+  });
 }
 
 // ===== Direct Gemini REST SSE streaming =====
