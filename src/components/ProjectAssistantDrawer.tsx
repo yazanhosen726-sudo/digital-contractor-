@@ -18,7 +18,7 @@ import {
   SheetTrigger,
 } from '@/components/ui/sheet';
 
-const ASSISTANT_WORKER_URL = 'https://plain-math-7950.yazanbosen726.workers.dev';
+const ASSISTANT_WORKER_URL = 'https://plain-math-7950.yazanhosen726.workers.dev';
 
 const ASSISTANT_STARTER_PROMPTS = [
   'Summarize budget, actual cost, and open commitments.',

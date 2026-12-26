@@ -60,7 +60,7 @@ describe("ProjectAssistantDrawer", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("https://plain-math-7950.yazanbosen726.workers.dev");
+    expect(url).toBe("https://plain-math-7950.yazanhosen726.workers.dev");
     expect((init.headers as Record<string, string>)["Authorization"]).toBe("Bearer aaa.bbb.ccc");
     expect(JSON.parse(String(init.body))).toEqual({
       projectId: PROJECT_ID,
