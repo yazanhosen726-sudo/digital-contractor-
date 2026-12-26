@@ -39,3 +39,26 @@ export function summarizeLineCosts(lines: CostLine[]) {
     totalCents: missing === 0 && lines.length > 0 ? cents : null,
   };
 }
+
+export type DerivedInvoiceStatus = "draft" | "void" | "paid" | "overdue" | "pending";
+
+export function computeInvoiceBalanceStatus(
+  invoice: { status: string; total_amount: number | string; due_date: string | null },
+  paidCents: bigint,
+  today: string = new Date().toISOString().slice(0, 10),
+): { status: DerivedInvoiceStatus; totalCents: bigint; paidCents: bigint; remainingCents: bigint } {
+  const totalCents = toCents(invoice.total_amount);
+  const remainingCents = totalCents > paidCents ? totalCents - paidCents : 0n;
+  let status: DerivedInvoiceStatus;
+  if (invoice.status === "draft" || invoice.status === "void") {
+    status = invoice.status;
+  } else if (totalCents > 0n && totalCents - paidCents <= 0n) {
+    status = "paid";
+  } else if (invoice.due_date && invoice.due_date < today) {
+    status = "overdue";
+  } else {
+    status = "pending";
+  }
+  return { status, totalCents, paidCents, remainingCents };
+}
+

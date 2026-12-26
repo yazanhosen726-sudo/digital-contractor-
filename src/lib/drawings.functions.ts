@@ -3,7 +3,16 @@ import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import type { Database, Json } from "@/integrations/supabase/types";
-import { assertDrawingAccess, DWG_CONVERSION_MESSAGE, validateDrawing, type PdfInspection } from "./drawings";
+import {
+  assertDrawingAccess,
+  DWG_CONVERSION_MESSAGE,
+  IFC_VIEWER_MESSAGE,
+  isIfcFileName,
+  MAX_DRAWING_BYTES,
+  MAX_IFC_BYTES,
+  validateDrawing,
+  type PdfInspection,
+} from "./drawings";
 import { MEASUREMENT_VERSION } from "./measurements";
 
 const drawingInput = z.object({ documentId: z.string().uuid(), projectId: z.string().uuid() });
@@ -33,21 +42,24 @@ export const uploadDrawing = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const projectId = z.string().uuid().parse(data.get("projectId"));
     const file = data.get("file");
-    if (!(file instanceof File)) throw new Error("Select a PDF, DXF or DWG drawing.");
+    if (!(file instanceof File)) throw new Error("Select a PDF, DXF, DWG or IFC drawing.");
     const { supabase, userId } = context;
     const { data: project, error: projectError } = await supabase.from("projects").select("id,org_id").eq("id", projectId).single();
     if (projectError || !project) throw new Error("Project is not accessible.");
     const { data: writer, error: roleError } = await supabase.rpc("can_write_org", { _org: project.org_id });
     if (roleError || !writer) throw new Error("You do not have permission to upload drawings.");
-    if (file.size > 20 * 1024 * 1024) throw new Error("Drawing files must be no larger than 20 MiB.");
+    const isIfc = isIfcFileName(file.name);
+    if (isIfc && file.size > MAX_IFC_BYTES) throw new Error("IFC files must be no larger than 20 MiB.");
+    if (!isIfc && file.size > MAX_DRAWING_BYTES) throw new Error("Drawing files must be no larger than 20 MiB.");
     const bytes = new Uint8Array(await file.arrayBuffer());
     const format = validateDrawing(bytes, file.name);
     const hash = await crypto.subtle.digest("SHA-256", bytes);
     const checksum = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
     const id = crypto.randomUUID();
     const path = `${project.org_id}/${project.id}/${id}.${format}`;
-    const mimeType = { pdf: "application/pdf", dxf: "image/vnd.dxf", dwg: "image/vnd.dwg" }[format];
-    const { error: insertError } = await supabase.from("documents").insert({ id, org_id: project.org_id, project_id: project.id, storage_path: path, file_name: file.name.replace(/[\x00-\x1f]/g, "").slice(0, 200), kind: "drawing", mime_type: mimeType, size_bytes: bytes.byteLength, uploaded_by: userId, status: "uploaded", extracted_data: { checksum, pipeline: `${format}-inspection-v1`, attempts: [] } });
+    const mimeType = { pdf: "application/pdf", dxf: "image/vnd.dxf", dwg: "image/vnd.dwg", ifc: "application/x-step" }[format];
+    const pipeline = format === "ifc" ? "ifc-viewer-v1" : `${format}-inspection-v1`;
+    const { error: insertError } = await supabase.from("documents").insert({ id, org_id: project.org_id, project_id: project.id, storage_path: path, file_name: file.name.replace(/[\x00-\x1f]/g, "").slice(0, 200), kind: "drawing", mime_type: mimeType, size_bytes: bytes.byteLength, uploaded_by: userId, status: "uploaded", extracted_data: { checksum, pipeline, attempts: [] } });
     if (insertError) { console.error("Drawing record insert failed", insertError.code, insertError.message); throw new Error("Could not record the drawing."); }
     const { error: uploadError } = await supabase.storage.from("documents").upload(path, bytes, { contentType: mimeType, upsert: false });
     if (uploadError) {
@@ -63,6 +75,7 @@ export const inspectDrawing = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase } = context;
     const { document, previous } = await loadWritableDrawing(supabase, data);
+    if (isIfcFileName(document.file_name)) throw new Error(IFC_VIEWER_MESSAGE);
     if (previous["inspection"] && document.status === "needs_review") return { id: document.id, status: "needs_review" };
     if (document.status === "extracting" && Date.now() - Date.parse(document.updated_at) < 120_000) throw new Error("Inspection is already running. Try again in two minutes if it remains interrupted.");
     const now = new Date().toISOString();
@@ -101,6 +114,7 @@ export const extractDrawingMeasurements = createServerFn({ method: "POST" })
   .handler(async ({ data, context }) => {
     const { supabase } = context;
     const { document, previous } = await loadWritableDrawing(supabase, data);
+    if (isIfcFileName(document.file_name)) throw new Error(IFC_VIEWER_MESSAGE);
     const inspection = previous["inspection"];
     const checksum = previous["checksum"];
     if (!inspection || typeof inspection !== "object" || typeof checksum !== "string") throw new Error("Inspect this drawing before extracting measurements.");
@@ -117,3 +131,43 @@ export const extractDrawingMeasurements = createServerFn({ method: "POST" })
     if (error) throw new Error("Could not save measurements. Try again.");
     return { id: document.id, status: measurements.status };
   });
+
+export const deleteDrawing = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth])
+  .inputValidator(drawingInput)
+  .handler(async ({ data, context }) => {
+    const { supabase } = context;
+    const { document } = await loadWritableDrawing(supabase, data);
+    const { data: isAdmin, error: roleError } = await supabase.rpc("is_org_admin", { _org: document.org_id });
+    if (roleError || !isAdmin) throw new Error("Only organization owners and admins can delete drawings.");
+    const { data: removed, error: deleteError } = await supabase
+      .from("documents")
+      .delete()
+      .eq("id", document.id)
+      .eq("org_id", document.org_id)
+      .eq("project_id", data.projectId)
+      .eq("kind", "drawing")
+      .select("id, storage_path")
+      .maybeSingle();
+    if (deleteError) {
+      if (deleteError.code === "23503") {
+        throw new Error("This drawing cannot be deleted because it has recorded measurement review decisions.");
+      }
+      if (deleteError.code === "42501") {
+        throw new Error("You do not have permission to delete this drawing.");
+      }
+      console.error("Drawing record delete failed", deleteError.code, deleteError.message);
+      throw new Error("Could not delete drawing. Try again.");
+    }
+    if (!removed) throw new Error("Drawing could not be deleted or no longer exists.");
+    if (removed.storage_path !== document.storage_path || removed.storage_path.includes("..")) {
+      return { id: removed.id, storageRemoved: false, warning: "Drawing record deleted, but the stored file path could not be verified for cleanup." };
+    }
+    const { error: storageError } = await supabase.storage.from("documents").remove([removed.storage_path]);
+    if (storageError) {
+      console.error("Drawing file cleanup failed", storageError.message);
+      return { id: removed.id, storageRemoved: false, warning: "Drawing record deleted, but the stored file could not be removed." };
+    }
+    return { id: removed.id, storageRemoved: true };
+  });
+

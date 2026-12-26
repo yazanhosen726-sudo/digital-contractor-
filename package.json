@@ -4,7 +4,7 @@
   "sideEffects": false,
   "type": "module",
   "scripts": {
-    "dev": "vite dev",
+    "dev": "vite dev --host 0.0.0.0 --port 3000",
     "build": "vite build",
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.101",
+    "@google/genai": "^2.4.0",
     "@hookform/resolvers": "^5.2.2",
     "@lovable.dev/ai-gateway": "^0.1.21",
     "@radix-ui/react-accordion": "^1.2.12",
@@ -52,7 +53,11 @@
     "@tanstack/react-router": "1.170.41",
     "@tanstack/react-start": "1.168.60",
     "@tanstack/router-plugin": "1.168.42",
+    "@thatopen/components": "^3.6.1",
+    "@thatopen/fragments": "^3.6.2",
+    "@types/three": "^0.188.0",
     "ai": "^7.0.148",
+    "camera-controls": "^3.1.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
@@ -70,10 +75,12 @@
     "sonner": "^2.0.7",
     "tailwind-merge": "^3.5.0",
     "tailwindcss": "^4.2.1",
+    "three": "^0.188.0",
     "tw-animate-css": "^1.3.4",
     "unpdf": "1.4.0",
     "vaul": "^1.1.2",
     "vite-tsconfig-paths": "^6.0.2",
+    "web-ifc": "^0.0.81",
     "zod": "^3.25.76"
   },
   "devDependencies": {

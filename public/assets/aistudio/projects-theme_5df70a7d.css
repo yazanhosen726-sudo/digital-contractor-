@@ -1,0 +1,20 @@
+/* Digital Contractor design tokens. Import once from the app's Tailwind v4 entry stylesheet. */
+@theme {
+  --color-dc-canvas: #efeae5;
+  --color-dc-surface: #f6f2ee;
+  --color-dc-ivory: #ebe6e1;
+  --color-dc-track: #e1dad3;
+  --color-dc-ink: #141414;
+  --color-dc-slate: #3b434e;
+  --color-dc-muted: #5f5953;
+  --color-dc-placeholder: #8d8781;
+  --color-dc-bronze: #a87645;
+  --color-dc-bronze-light: #e8c194;
+  --color-dc-success: #7cc57f;
+  --color-dc-charcoal: #1c1b1a;
+  --color-dc-graphite: #2b2927;
+  --color-dc-danger: #b5523b;
+
+  --shadow-dc-card: 0 1px 2px rgb(20 20 20 / 0.04), 0 10px 28px -12px rgb(60 44 28 / 0.22);
+  --shadow-dc-float: 0 12px 32px -10px rgb(20 20 20 / 0.35);
+}

@@ -1,12 +1,93 @@
-import { createFileRoute, Link } from '@tanstack/react-router';
+import { createFileRoute } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { ChartNoAxesCombined, CheckCircle2, FileText, HardHat, Receipt } from 'lucide-react';
-import { membershipQuery, projectsQuery, WRITE_ROLES } from '@/lib/org';
+import { Building2 } from 'lucide-react';
+import { authUserQuery, membershipQuery, projectsQuery } from '@/lib/org';
 import { screenHead } from '@/lib/screen-data';
 import { Screen } from '@/components/Screen';
-import { ProjectList, CreateOrg } from '@/components/ProjectList';
+import { CreateOrg } from '@/components/ProjectList';
+import { DcDarkCard, DcImg } from '@/components/dc/DcUi';
 import { useLanguage } from '@/lib/language';
-import construction from '@/assets/construction.jpg.asset.json';
-export const Route = createFileRoute('/_authenticated/dashboard')({ head: () => screenHead('Dashboard', 'Your real construction projects and business workspace.'), component: Dashboard });
-function Dashboard() { const { t } = useLanguage(); const { data: membership, isPending, error } = useQuery(membershipQuery); const org = membership?.organizations; return <Screen title="Dashboard" orgName={org?.name}>{isPending ? <p>{t('Loading…')}</p> : error ? <p role="alert">{error.message}</p> : org ? <Overview orgId={org.id} canWrite={WRITE_ROLES.includes(membership.role)} /> : <CreateOrg />}</Screen>; }
-function Overview({ orgId, canWrite }: { orgId: string; canWrite: boolean }) { const { t } = useLanguage(); const { data: projects = [], error } = useQuery(projectsQuery(orgId)); return <><h2 className="mb-5 text-xl font-bold">{t('Welcome back')}</h2>{error && <p role="alert">{error.message}</p>}<section className="dc-feature mb-5 flex min-h-40 items-center justify-between gap-4 rounded-lg p-5"><div><p className="text-sm opacity-80">{t('Total projects')}</p><p className="mt-2 text-4xl font-bold">{projects.length}</p><Link className="mt-3 inline-block text-sm underline" to="/projects">{t('View all')}</Link></div><img className="h-28 w-36 max-w-[45%] rounded-lg object-cover sm:w-52" src={construction.url} alt={t('Illustrative construction image')} /></section><div className="mb-8 grid grid-cols-2 gap-4">{[{ label: 'Active projects', value: projects.filter(p => p.status === 'active').length, Icon: HardHat }, { label: 'Completed projects', value: projects.filter(p => p.status === 'completed').length, Icon: CheckCircle2 }].map(({ label, value, Icon }) => <div key={label} className="dc-record"><Icon className="mb-3 size-5 text-primary" /><p className="text-xs text-muted-foreground">{t(label)}</p><p className="mt-1 text-2xl font-bold">{value}</p></div>)}</div><ProjectList orgId={orgId} canWrite={canWrite} compact /><nav className="mt-8 grid gap-3 sm:grid-cols-3">{[{ label: 'Expenses', to: '/expenses', Icon: Receipt }, { label: 'Invoices', to: '/invoices', Icon: FileText }, { label: 'Financial analytics', to: '/analytics', Icon: ChartNoAxesCombined }].map(({ label, to, Icon }) => <Link key={to} to={to} className="flex items-center gap-3 border-b py-4 text-sm font-semibold"><Icon className="size-4 text-primary" />{t(label)}</Link>)}</nav></>; }
+import { DC_IMAGES } from '@/lib/workspace-mock';
+
+export const Route = createFileRoute('/_authenticated/dashboard')({
+  head: () => screenHead('Dashboard', 'Your real construction projects and business workspace.'),
+  component: Dashboard,
+});
+
+function Dashboard() {
+  const { t } = useLanguage();
+  const { data: membership, isPending, error } = useQuery(membershipQuery);
+  const org = membership?.organizations;
+  return (
+    <Screen title="Dashboard" orgName={org?.name} hideTitle>
+      {isPending ? (
+        <p className="text-sm text-dc-muted">{t('Loading…')}</p>
+      ) : error ? (
+        <p role="alert" className="rounded-[18px] bg-dc-surface p-4 text-sm text-dc-danger shadow-dc-card">
+          {error.message}
+        </p>
+      ) : org ? (
+        <Overview orgId={org.id} orgName={org.name} />
+      ) : (
+        <CreateOrg />
+      )}
+    </Screen>
+  );
+}
+
+function Overview({ orgId, orgName }: { orgId: string; orgName: string }) {
+  const { t } = useLanguage();
+  const { data: projects = [], error } = useQuery(projectsQuery(orgId));
+  const { data: authUser } = useQuery(authUserQuery);
+  const rawDisplayName = authUser?.user_metadata?.['display_name'];
+  const contractorName =
+    typeof rawDisplayName === 'string' && rawDisplayName.trim()
+      ? rawDisplayName.trim()
+      : orgName;
+
+  return (
+    <div className="space-y-6">
+      {error && (
+        <p role="alert" className="rounded-[18px] bg-dc-surface p-4 text-sm text-dc-danger shadow-dc-card">
+          {error.message}
+        </p>
+      )}
+
+      {/* Journey #1 — Dark obsidian Home / Clean Start architectural hero */}
+      <DcDarkCard className="relative overflow-hidden p-0 sm:p-0">
+        <div className="grid items-stretch lg:grid-cols-[1.15fr_0.85fr]">
+          <div className="flex flex-col justify-between gap-6 p-6 sm:p-8">
+            <div>
+              <p className="text-sm font-medium text-dc-bronze-light">{t('Welcome back,')}</p>
+              <h1 className="mt-1 text-[30px] font-bold leading-tight tracking-tight text-dc-surface sm:text-[38px]">
+                <bdi>{orgName}</bdi>
+              </h1>
+              <p className="mt-2.5 max-w-md text-sm leading-relaxed text-dc-surface/75">
+                {projects.length === 0
+                  ? t('Start your first project and manage it from A to Z.')
+                  : t('Manage your projects, finances and site operations.')}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="dc-bronze-gradient inline-flex h-12 max-w-full items-center gap-2 rounded-full px-6 text-sm font-bold text-dc-ink shadow-[0_10px_28px_-10px_rgb(232_193_148/0.6)]">
+                <Building2 className="size-4 shrink-0" strokeWidth={2.5} aria-hidden="true" />
+                <span className="truncate"><bdi>{contractorName}</bdi></span>
+              </div>
+            </div>
+          </div>
+
+          <div className="relative min-h-48 overflow-hidden bg-dc-charcoal lg:min-h-64">
+            <DcImg
+              src={DC_IMAGES.heroBlueprint}
+              alt={t('Illustrative construction image')}
+              loading="eager"
+              className="size-full object-cover"
+            />
+            <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-dc-charcoal/80 via-transparent to-transparent lg:bg-gradient-to-r lg:from-dc-charcoal/80 lg:via-transparent rtl:lg:bg-gradient-to-l" />
+          </div>
+        </div>
+      </DcDarkCard>
+    </div>
+  );
+}

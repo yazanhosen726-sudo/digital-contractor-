@@ -1,6 +1,11 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { assertInvoiceDraftSchema, calculateLineCost, summarizeLineCosts } from "./invoice-draft";
+import {
+  assertInvoiceDraftSchema,
+  calculateLineCost,
+  computeInvoiceBalanceStatus,
+  summarizeLineCosts,
+} from "./invoice-draft";
 import { BOQ_COSTS_UNAVAILABLE } from "./boq-schema";
 
 describe("BOQ and invoice draft costs", () => {
@@ -41,3 +46,27 @@ describe("BOQ and invoice draft costs", () => {
     expect(() => assertInvoiceDraftSchema({ boqCostsAvailable: true, invoiceStorageMissing: false })).not.toThrow();
   });
 });
+
+describe("Invoice payment-backed balance status", () => {
+  it("preserves draft and void statuses regardless of due date", () => {
+    expect(computeInvoiceBalanceStatus({ status: "draft", total_amount: 500, due_date: "2020-01-01" }, 0n, "2026-12-22").status).toBe("draft");
+    expect(computeInvoiceBalanceStatus({ status: "void", total_amount: 500, due_date: "2020-01-01" }, 0n, "2026-12-22").status).toBe("void");
+  });
+
+  it("marks issued invoices paid when payments cover the total", () => {
+    const result = computeInvoiceBalanceStatus({ status: "issued", total_amount: 1000, due_date: "2026-12-01" }, 100000n, "2026-12-22");
+    expect(result.status).toBe("paid");
+    expect(result.remainingCents).toBe(0n);
+  });
+
+  it("marks partially paid issued invoices overdue or pending with exact remaining cents", () => {
+    const overdue = computeInvoiceBalanceStatus({ status: "issued", total_amount: 1000, due_date: "2026-12-01" }, 25050n, "2026-12-22");
+    expect(overdue.status).toBe("overdue");
+    expect(overdue.remainingCents).toBe(74950n);
+
+    const pending = computeInvoiceBalanceStatus({ status: "issued", total_amount: 1000, due_date: "2026-12-30" }, 25050n, "2026-12-22");
+    expect(pending.status).toBe("pending");
+    expect(pending.remainingCents).toBe(74950n);
+  });
+});
+

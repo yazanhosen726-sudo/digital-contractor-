@@ -49,7 +49,7 @@ export function ProjectTakeoff({ projectId, orgId, canWrite }: { projectId: stri
   const summary = summarizeTakeoff(items, catalog);
 
   return (
-    <section className="mt-8 border-t pt-6" aria-label="Quantity takeoff">
+    <section aria-label="Quantity takeoff">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold">Quantity takeoff</h2>

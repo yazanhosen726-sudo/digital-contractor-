@@ -1,0 +1,16 @@
+# Dedicated Wrangler configuration for the standalone Project AI Assistant Worker.
+# Kept inside cloudflare/ so it does not affect the main TanStack application build/deploy.
+#
+# Deploy ONLY this Worker while preserving existing Cloudflare dashboard secrets and vars:
+#   npx wrangler deploy --config cloudflare/wrangler.toml --keep-vars
+#
+# Expected bindings already configured in Cloudflare (do not hardcode here):
+#   - GEMINI_API_KEY      (Secret)
+#   - SUPABASE_URL        (Text variable)
+#   - SUPABASE_ANON_KEY   (Text variable)
+#   - ASSISTANT_ALLOWED_ORIGINS (Optional comma-separated text variable)
+
+name = "plain-math-7950"
+main = "project-assistant-worker.js"
+compatibility_date = "2025-07-13"
+workers_dev = true

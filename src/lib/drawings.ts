@@ -1,8 +1,10 @@
 export const MAX_PDF_BYTES = 20 * 1024 * 1024;
 export const MAX_DRAWING_BYTES = MAX_PDF_BYTES;
+export const MAX_IFC_BYTES = 20 * 1024 * 1024;
 export const MAX_PDF_PAGES = 50;
 export const DWG_CONVERSION_MESSAGE = "DWG inspection is not available in this app. Convert the drawing to ASCII DXF in AutoCAD or another CAD editor, then upload the DXF. The original DWG remains stored; no measurements were extracted.";
-export type DrawingFormat = "pdf" | "dxf" | "dwg";
+export const IFC_VIEWER_MESSAGE = "IFC models open in the 3D Viewer. Use Open in 3D to inspect geometry, elements, and quantities.";
+export type DrawingFormat = "pdf" | "dxf" | "dwg" | "ifc";
 export type TextEvidence = { text: string; x: number; y: number; width: number; height: number };
 export type PageInspection = { page: number; textItems: TextEvidence[]; vectorOperators: number; imageOperators: number; annotationCandidates: string[] };
 export type CadPoint = { x: number; y: number };
@@ -20,10 +22,14 @@ export type CadInspection = {
 };
 export type PdfInspection = { version: 1; inspectedAt: string; pageCount: number; pages: PageInspection[]; measurementStatus: "unverified"; warnings: string[]; format?: "pdf" | "dxf"; cad?: CadInspection };
 
+export function isIfcFileName(name: string): boolean {
+  return name.toLowerCase().endsWith(".ifc");
+}
+
 export function drawingFormat(name: string): DrawingFormat {
   const extension = name.toLowerCase().match(/\.([^.]+)$/)?.[1];
-  if (extension === "pdf" || extension === "dxf" || extension === "dwg") return extension;
-  throw new Error("Select a PDF, DXF or DWG drawing.");
+  if (extension === "pdf" || extension === "dxf" || extension === "dwg" || extension === "ifc") return extension;
+  throw new Error("Select a PDF, DXF, DWG or IFC drawing.");
 }
 
 export function validatePdf(bytes: Uint8Array, name: string) {
@@ -35,6 +41,12 @@ export function validatePdf(bytes: Uint8Array, name: string) {
 export function validateDrawing(bytes: Uint8Array, name: string): DrawingFormat {
   const format = drawingFormat(name);
   if (format === "pdf") { validatePdf(bytes, name); return format; }
+  if (format === "ifc") {
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_IFC_BYTES) throw new Error("IFC files must be nonempty and no larger than 20 MiB.");
+    const header = new TextDecoder().decode(bytes.subarray(0, 1024)).replace(/^\uFEFF/, "");
+    if (!/^\s*ISO-10303-21\s*;/i.test(header)) throw new Error("The file does not have a valid IFC header.");
+    return format;
+  }
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_DRAWING_BYTES) throw new Error(`${format.toUpperCase()} files must be nonempty and no larger than 20 MiB.`);
   if (format === "dwg") {
     if (!/^AC10\d\d$/.test(new TextDecoder().decode(bytes.subarray(0, 6)))) throw new Error("The file does not have a valid DWG signature.");

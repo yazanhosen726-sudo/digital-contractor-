@@ -83,7 +83,7 @@ export function ProjectBoq({ projectId, canWrite }: { projectId: string; canWrit
   const boqs = data?.boqs ?? [];
 
   return (
-    <section className="mt-8 border-t pt-6" aria-label="Bill of quantities">
+    <section aria-label="Bill of quantities">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold">Bill of quantities</h2>

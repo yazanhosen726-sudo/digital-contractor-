@@ -2,8 +2,10 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { TakeoffUnit } from './takeoff';
 import type { Database } from '@/integrations/supabase/types';
 
-// Contracts for preserved Bolt modules. These tables are NOT provisioned in the
-// connected database; this file describes their expected shape, not availability.
+// Contracts for preserved Bolt modules. In the connected database,
+// measurement_review_events, takeoff_items, takeoff_item_sources, boqs, and
+// boq_items are provisioned (anon revoked on takeoff/boq); procurement_* and
+// purchase_estimate* tables are not provisioned (PGRST205).
 type Table<R, Required extends keyof R> = {
   Row: R; Insert: Pick<R, Required> & Partial<R>; Update: Partial<R>; Relationships: [];
 };

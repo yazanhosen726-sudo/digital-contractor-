@@ -20,9 +20,13 @@ import { badgeVariants } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { BoqLineList, formatBoqNumber } from "@/components/BoqLineList";
 import { BoqLineDialog } from "@/components/BoqLineDialog";
+import { CreateInvoiceDraftDialog, InvoiceDraftEditorDialog } from "@/components/InvoiceDraftDialog";
 import { BOQ_COSTS_UNAVAILABLE } from "@/lib/boq-schema";
 
 const STATUS_LABELS = { draft: "Draft", issued: "Issued" } as const;
+const EMPTY_LINES: BoqLine[] = [];
+const EMPTY_TAKEOFF: never[] = [];
+const EMPTY_CATALOG: never[] = [];
 
 export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq }: {
   boqId: string;
@@ -37,6 +41,8 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
   const revise = useServerFn(createBoqRevision);
   const reorder = useServerFn(reorderBoqLines);
   const [editing, setEditing] = useState<{ line: BoqLine | null } | null>(null);
+  const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [openInvoiceId, setOpenInvoiceId] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const key = ["boq", boqId];
   const { data, error, isPending } = useQuery({
@@ -44,17 +50,17 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
     queryFn: () => load({ data: { boqId } }),
   });
 
-  const lines = data?.lines ?? [];
-  const takeoffItems = data?.takeoffItems ?? [];
-  const catalog = data?.catalog ?? [];
+  const lines = data?.lines ?? EMPTY_LINES;
+  const takeoffItems = data?.takeoffItems ?? EMPTY_TAKEOFF;
+  const catalog = data?.catalog ?? EMPTY_CATALOG;
   const live = useMemo<Map<string, LiveQuantity>>(() => liveQuantities(takeoffItems, catalog), [takeoffItems, catalog]);
-  const issues = validateBoq(lines, live);
-  const errorCount = issues.filter(issueItem => issueItem.severity === "error").length;
-  const summary = summarizeBoqByUnit(lines);
-  const sections = groupBySection(lines).map(group => group.section);
+  const issues = useMemo(() => validateBoq(lines, live), [lines, live]);
+  const errorCount = useMemo(() => issues.filter(issueItem => issueItem.severity === "error").length, [issues]);
+  const summary = useMemo(() => summarizeBoqByUnit(lines), [lines]);
+  const sections = useMemo(() => groupBySection(lines).map(group => group.section), [lines]);
   const issued = data?.boq.status === "issued";
   const editable = canWrite && !issued;
-  const lineById = new Map(lines.map(line => [line.id, line]));
+  const lineById = useMemo(() => new Map(lines.map(line => [line.id, line])), [lines]);
 
   async function run(action: () => Promise<unknown>, success: string) {
     setWorking(true);
@@ -133,6 +139,9 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
               {editable && <Button variant="outline" disabled={working} onClick={() => setEditing({ line: null })}><Plus className="mr-2 size-4" />Add line</Button>}
               {editable && <Button disabled={working || errorCount > 0} onClick={issueNow}>Issue BOQ</Button>}
               {canWrite && issued && <Button variant="outline" disabled={working} onClick={() => void createRevision()}>New revision</Button>}
+              {canWrite && issued && data.costingAvailable && (
+                <Button disabled={working} onClick={() => setCreatingInvoice(true)}>Create invoice draft</Button>
+              )}
               {editable && errorCount > 0 && <p className="text-sm text-destructive">Resolve {errorCount} {errorCount === 1 ? "error" : "errors"} to issue.</p>}
             </div>
 
@@ -215,6 +224,29 @@ export function BoqEditorDialog({ boqId, projectId, canWrite, onClose, onOpenBoq
             open
             onOpenChange={open => { if (!open) setEditing(null); }}
             onChanged={() => void qc.invalidateQueries({ queryKey: key })}
+          />
+        )}
+
+        {creatingInvoice && data && (
+          <CreateInvoiceDraftDialog
+            open
+            onOpenChange={open => { if (!open) setCreatingInvoice(false); }}
+            boqId={data.boq.id}
+            boqTitle={`${data.boq.title} · Rev ${data.boq.revision}`}
+            projectId={projectId}
+            onCreated={invoiceId => {
+              setCreatingInvoice(false);
+              setOpenInvoiceId(invoiceId);
+            }}
+          />
+        )}
+
+        {openInvoiceId && (
+          <InvoiceDraftEditorDialog
+            key={openInvoiceId}
+            invoiceId={openInvoiceId}
+            canWrite={canWrite}
+            onClose={() => setOpenInvoiceId(null)}
           />
         )}
       </DialogContent>
