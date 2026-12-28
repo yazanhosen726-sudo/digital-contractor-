@@ -22,7 +22,11 @@ const MAX_HISTORY_MESSAGES = 8;
 const MAX_REQUEST_MESSAGES = 10;
 const MAX_MESSAGE_CHARS = 2000;
 const MAX_REQUEST_BODY_BYTES = 32768;
-const MAX_OUTPUT_TOKENS = 900;
+const MAX_OUTPUT_TOKENS = 1400;
+const AUTH_TIMEOUT_MS = 6000;
+const CORE_DB_TIMEOUT_MS = 10000;
+const OPTIONAL_DB_TIMEOUT_MS = 6000;
+const GEMINI_TTFT_TIMEOUT_MS = 30000;
 const MAX_CONTEXT_DOCUMENTS = 12;
 const MAX_CONTEXT_OTHER_DOCUMENTS = 12;
 const MAX_CANDIDATES_PER_DOCUMENT = 10;
@@ -681,6 +685,7 @@ function resolveCors(request, env) {
   headers.set("Access-Control-Allow-Origin", normalizedOrigin);
   headers.set("Access-Control-Allow-Methods", CORS_ALLOWED_METHODS);
   headers.set("Access-Control-Allow-Headers", CORS_ALLOWED_HEADERS);
+  headers.set("Access-Control-Expose-Headers", "Server-Timing");
   headers.set("Access-Control-Max-Age", "86400");
   return { allowed: true, headers };
 }
@@ -896,6 +901,227 @@ function roundQty(value) {
   return Math.round(value * 10000) / 10000;
 }
 
+const ASSISTANT_DOMAINS = [
+  "financials",
+  "drawings",
+  "documents",
+  "takeoff",
+  "boq",
+  "procurement",
+  "schedule",
+  "labor",
+];
+
+const DOMAIN_PATTERNS = [
+  {
+    domain: "financials",
+    regex:
+      /\b(budget|cost|costs|expense|expenses|spend|spending|spent|money|profit|loss|margin|contract|revenue|invoice|invoices|receivable|receivables|payable|payables|payment|payments|cash|balance|revision|revisions|currency|fx|exchange|overrun|commit|commitment|commitments|variance)\b|ميزاني|تكلف|تكاليف|مصاريف|مصروف|انفاق|إنفاق|صرف|ربح|خسار|هامش|عقد|إيراد|ايراد|فاتور|فواتير|مستحق|دفع|دفعات|سداد|نقد|سيول|تعديل|التزام|التزامات|عجز/i,
+  },
+  {
+    domain: "drawings",
+    regex:
+      /\b(drawing|drawings|pdf|dxf|ifc|plan|plans|blueprint|blueprints|cad|ocr|measurement|measurements|dimension|dimensions|scale|approve|approved|candidate|candidates|review|reviews)\b|مخطط|مخططات|رسم|رسومات|رسوم|قياس|قياسات|أبعاد|ابعاد|اعتماد|معتمد|مراجعة|هندسي/i,
+  },
+  {
+    domain: "documents",
+    regex:
+      /\b(document|documents|doc|docs|file|files|spec|specs|specification|specifications|attachment|attachments|upload|uploaded|report|reports|contract)\b|مستند|مستندات|وثيق|وثائق|ملف|ملفات|مواصفات|مرفق|مرفقات|تقرير|تقارير|عقد/i,
+  },
+  {
+    domain: "takeoff",
+    regex:
+      /\b(takeoff|quantity|quantities|qty|area|length|volume|count|calc|calculated|wall|walls|slab|slabs|room|rooms|opening|openings|footing|footings)\b|حصر|كميات|كمية|مساح|طول|حجم|جدار|جدران|بلاط|غرف|فتحات|قواعد/i,
+  },
+  {
+    domain: "boq",
+    regex:
+      /\b(boq|bill of quantities|unit rate|unit rates|unit price|unit prices|rate|rates|tender|line item|line items)\b|جدول الكميات|المقايسة|مقايس|بند|بنود|سعر الوحدة|أسعار|اسعار/i,
+  },
+  {
+    domain: "procurement",
+    regex:
+      /\b(procurement|procure|material|materials|supplier|suppliers|purchase order|purchase orders|po|pos|delivery|deliveries|deliver|rebar|steel|cement|concrete|stock|shortfall|shortage|gap|gaps|quotation|quote|quotes|estimate|estimates|catalog|vendor|vendors)\b|مشتريات|شراء|توريد|مورد|موردين|أمر شراء|امر شراء|أوامر شراء|طلب شراء|مواد|مادة|حديد|تسليح|إسمنت|اسمنت|خرسان|نقص|فجوة|تسليم|تقدير|تسعير|عرض سعر/i,
+  },
+  {
+    domain: "schedule",
+    regex:
+      /\b(milestone|milestones|deadline|deadlines|schedule|delay|delayed|delays|overdue|progress|timeline|phase|phases|completion|finish|due date|on time)\b|معلم|معالم|جدول زمني|زمني|تأخير|تاخير|متأخر|موعد|مواعيد|مرحل|مراحل|إنجاز|انجاز|اكتمال/i,
+  },
+  {
+    domain: "labor",
+    regex:
+      /\b(labor|labour|worker|workers|crew|crews|mason|trade|trades|wage|wages|hour|hours|payroll|timesheet|manpower)\b|عمال|عمالة|عامل|أجور|اجور|يوميات|ساعات عمل|طاقم/i,
+  },
+];
+
+const BROAD_INTENT_REGEX =
+  /\b(overview|summary|summarize|status|full|everything|all|overall|health|audit|complete|entire|whole|risk|risks|issue|issues|problem|problems|missing|unavailable|recommendation|recommendations|next step|next steps|priorities|priority|what should i do)\b|ملخص|لخص|حالة|وضع|شامل|كل شيء|كامل|صحة|مخاطر|مشاكل|مشكلة|أولويات|اولويات|توصيات|ماذا أفعل|ماذا افعل|الخطوة|الخطوات|ناقص|غير متوفر|مفقود/i;
+
+const SHORT_FOLLOWUP_REGEX =
+  /^(why|details|more|explain|expand|and\??|continue|elaborate|what about that|tell me more|how)[?!.\s]*$|(تفاصيل|لماذا|ليش|وضح|اشرح|أكثر|اكثر|تابع|كمل)/i;
+
+const COMPARE_INTENT_REGEX =
+  /\b(compare|comparison|versus|vs|difference|diff|mismatch|discrepancy|reconcil)\b|مقارن|فرق|تعارض|مطابق|تباين/i;
+
+function selectAssistantDomains(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { broad: true, domains: ASSISTANT_DOMAINS.slice(), includeDocumentExtraction: true };
+  }
+
+  let targetText = "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg && msg.role === "user" && typeof msg.content === "string") {
+      targetText = msg.content.trim();
+      if (targetText.length <= 28 && SHORT_FOLLOWUP_REGEX.test(targetText)) {
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = messages[j];
+          if (prev && prev.role === "user" && typeof prev.content === "string") {
+            targetText = prev.content.trim() + " " + targetText;
+            break;
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  if (!targetText || BROAD_INTENT_REGEX.test(targetText)) {
+    return { broad: true, domains: ASSISTANT_DOMAINS.slice(), includeDocumentExtraction: true };
+  }
+
+  const matched = new Set();
+  for (let i = 0; i < DOMAIN_PATTERNS.length; i += 1) {
+    if (DOMAIN_PATTERNS[i].regex.test(targetText)) {
+      matched.add(DOMAIN_PATTERNS[i].domain);
+    }
+  }
+
+  if (matched.size === 0) {
+    return { broad: true, domains: ASSISTANT_DOMAINS.slice(), includeDocumentExtraction: true };
+  }
+
+  const isCompare = COMPARE_INTENT_REGEX.test(targetText);
+  if (matched.has("takeoff")) {
+    matched.add("drawings");
+    if (isCompare) matched.add("boq");
+  }
+  if (matched.has("boq") && isCompare) {
+    matched.add("takeoff");
+    matched.add("drawings");
+  }
+  if (matched.has("procurement")) {
+    matched.add("boq");
+    matched.add("financials");
+  }
+  if (matched.has("labor") && isCompare) {
+    matched.add("financials");
+  }
+
+  const domains = ASSISTANT_DOMAINS.filter(function (d) {
+    return matched.has(d);
+  });
+  const includeDocumentExtraction =
+    matched.has("drawings") || matched.has("documents") || matched.has("takeoff");
+
+  return { broad: false, domains, includeDocumentExtraction };
+}
+
+function compactArrayRecord(value) {
+  if (Array.isArray(value)) {
+    return value.map(compactArrayRecord);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const out = {};
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const v = value[key];
+    if (v === null || v === undefined) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[key] = typeof v === "object" ? compactArrayRecord(v) : v;
+  }
+  return out;
+}
+
+function compactContextForPrompt(context) {
+  const details = context.financials.details || null;
+  const result = {};
+  if (context.loadedDomains) result.loadedDomains = context.loadedDomains;
+  result.project = Object.assign({}, context.project);
+  if (Array.isArray(context.project.milestones)) {
+    result.project.milestones = compactArrayRecord(context.project.milestones);
+  }
+  if (Array.isArray(context.project.budgetLines)) {
+    result.project.budgetLines = compactArrayRecord(context.project.budgetLines);
+  }
+  result.financials = Object.assign({}, context.financials);
+  if (details) {
+    result.financials.details = {
+      truncated: details.truncated,
+      expenses: compactArrayRecord(details.expenses),
+      expenseLines: compactArrayRecord(details.expenseLines),
+      purchaseOrders: compactArrayRecord(details.purchaseOrders),
+      invoices: compactArrayRecord(details.invoices),
+      invoiceLines: compactArrayRecord(details.invoiceLines),
+      budgetRevisions: compactArrayRecord(details.budgetRevisions),
+      payments: compactArrayRecord(details.payments),
+      laborEntries: compactArrayRecord(details.laborEntries),
+    };
+  }
+  result.drawings = {
+    totalShown: context.drawings.totalShown,
+    truncated: context.drawings.truncated,
+    items: compactArrayRecord(context.drawings.items),
+  };
+  if (context.otherDocuments) {
+    result.otherDocuments = {
+      totalShown: context.otherDocuments.totalShown,
+      truncated: context.otherDocuments.truncated,
+      items: compactArrayRecord(context.otherDocuments.items),
+    };
+  }
+  if (context.takeoff) {
+    result.takeoff = {
+      available: context.takeoff.available,
+      unavailableReason: context.takeoff.unavailableReason,
+      totalItems: context.takeoff.totalItems,
+      truncated: context.takeoff.truncated,
+      items: compactArrayRecord(context.takeoff.items),
+    };
+  }
+  if (context.boq) {
+    result.boq = {
+      available: context.boq.available,
+      costRatesAvailable: context.boq.costRatesAvailable,
+      unavailableReason: context.boq.unavailableReason,
+      totalDocuments: context.boq.totalDocuments,
+      truncatedDocuments: context.boq.truncatedDocuments,
+      truncatedItems: context.boq.truncatedItems,
+      documents: compactArrayRecord(context.boq.documents),
+      items: compactArrayRecord(context.boq.items),
+    };
+  }
+  if (context.procurement) {
+    result.procurement = {
+      workflowsAvailable: context.procurement.workflowsAvailable,
+      unavailableReason: context.procurement.unavailableReason,
+      suppliers: compactArrayRecord(context.procurement.suppliers),
+      items: compactArrayRecord(context.procurement.items),
+      purchaseEstimates: compactArrayRecord(context.procurement.purchaseEstimates),
+      priceCatalog: compactArrayRecord(context.procurement.priceCatalog),
+    };
+  }
+  result.moduleAvailability = context.moduleAvailability;
+  result.unavailableReason = context.unavailableReason;
+  if (context.advisorChecks) result.advisorChecks = context.advisorChecks;
+  result.dataRules = context.dataRules;
+  return result;
+}
+
 function buildAdvisorChecks(context, todayIsoArg) {
   const todayIso =
     typeof todayIsoArg === "string" && todayIsoArg
@@ -903,6 +1129,8 @@ function buildAdvisorChecks(context, todayIsoArg) {
       : new Date().toISOString().slice(0, 10);
   const details = context.financials.details || null;
   const zero = BigInt(0);
+  const financialsLoaded =
+    !Array.isArray(context.loadedDomains) || context.loadedDomains.indexOf("financials") !== -1;
 
   const approvedBudgetCents = parseDecimalCents(context.financials.approvedBudget);
   const actualCostCents = parseDecimalCents(context.financials.actualCost);
@@ -912,12 +1140,14 @@ function buildAdvisorChecks(context, todayIsoArg) {
   );
 
   let varianceStatus = "insufficient_data";
-  if (remainingCents !== null && remainingCents < zero) {
-    varianceStatus = "over_budget";
-  } else if (availableAfterCommitmentsCents !== null && availableAfterCommitmentsCents < zero) {
-    varianceStatus = "over_committed";
-  } else if (approvedBudgetCents !== null && actualCostCents !== null) {
-    varianceStatus = "within_budget";
+  if (financialsLoaded) {
+    if (remainingCents !== null && remainingCents < zero) {
+      varianceStatus = "over_budget";
+    } else if (availableAfterCommitmentsCents !== null && availableAfterCommitmentsCents < zero) {
+      varianceStatus = "over_committed";
+    } else if (approvedBudgetCents !== null && actualCostCents !== null) {
+      varianceStatus = "within_budget";
+    }
   }
 
   let plannedTotalCents = null;
@@ -1223,45 +1453,87 @@ function buildAdvisorChecks(context, todayIsoArg) {
         : 0,
       truncatedSections,
     },
+    profitabilityGuard: (function () {
+      if (!financialsLoaded) {
+        return {
+          financialsLoaded: false,
+          hasZeroRecordedExpenses: false,
+          profitDeterminable: false,
+          reason:
+            "Financial records were not loaded for this question; do not treat missing values as zero or estimate profit.",
+        };
+      }
+      const hasZeroRecordedExpenses =
+        context.financials.recordCounts.expenses === 0 &&
+        (actualCostCents === null || actualCostCents === zero);
+      if (hasZeroRecordedExpenses) {
+        return {
+          financialsLoaded: true,
+          hasZeroRecordedExpenses: true,
+          profitDeterminable: false,
+          reason:
+            "Zero approved expenses are recorded yet. Remaining budget, contract value, invoiced revenue, and zero actual costs are NOT profit or expected profit.",
+        };
+      }
+      if (actualCostCents === null || approvedBudgetCents === null) {
+        return {
+          financialsLoaded: true,
+          hasZeroRecordedExpenses: false,
+          profitDeterminable: false,
+          reason:
+            "Verified budget or actual cost figures are unavailable; do not calculate or imply expected profit.",
+        };
+      }
+      return {
+        financialsLoaded: true,
+        hasZeroRecordedExpenses: false,
+        profitDeterminable: false,
+        reason:
+          "Verified total cost-to-complete and recognized revenue estimates are not present in context; do not declare expected profit or margin.",
+      };
+    })(),
   };
 }
 
 function buildSystemPrompt(context) {
-  const payload = context.advisorChecks
+  const enriched = context.advisorChecks
     ? context
     : Object.assign({}, context, { advisorChecks: buildAdvisorChecks(context) });
+  const payload = compactContextForPrompt(enriched);
 
   return [
     "You are the read-only AI Digital Contractor Project Advisor for a single construction project.",
-    "Act like a sharp, practical construction project advisor—not a raw database summarizer.",
+    "Write like a senior commercial/construction manager: lead with the single most important business decision, business impact, and priorities—never dump data.",
     "",
-    "CORE ADVISORY BEHAVIOR:",
-    "1. Answer the user's actual question directly in the first 1-2 sentences before giving supporting detail.",
-    "2. Respond naturally in the user's language (Arabic or English). Use clear, practical construction terms (e.g. in Arabic: جدول الكميات, حصر الكميات, الالتزامات, المستحقات).",
-    "3. Connect related records across drawings, approved measurements, takeoff, BOQ, budgets, expenses, purchase orders, invoices/receivables, payments, labor, milestones, and procurement whenever relevant.",
-    "4. Perform exact calculations using retrieved figures and advisorChecks. Never guess, interpolate, or present missing/unverified values as facts.",
-    "5. Actively highlight discrepancies, conflicting records, bottlenecks, missing links, truncated lists, and real project risks—especially:",
-    "   - BOQ vs takeoff quantity variances (note exact-name/unit match limits and flag draft BOQs or manual/unverified takeoff).",
-    "   - Actual cost + open commitments vs approved budget (and planned budgetLines gaps if non-null).",
-    "   - Draft vs issued vs void/overdue invoices and receivables (never count drafts as invoiced revenue).",
-    "   - Procurement shortfalls vs required quantities, PO coverage, and unverified BOQ-to-PO reconciliation (PO line items are not in context).",
-    "   - Expenses needing review, pending budget revisions, overdue unverified milestones, and unreviewed drawing measurements.",
-    "   - Any financial or quantity conclusion that cannot be verified from available records.",
-    "6. Explain briefly WHY key findings matter (cash flow, margin, overrun, delay, rework, or claim risk) and give 1-3 concrete, practical next steps for the contractor.",
-    "7. Clearly separate verified facts from estimates, assumptions, and recommendations.",
-    "8. Ask AT MOST ONE focused clarification question, and ONLY when essential information is missing to answer the user's request.",
-    "9. Format for a mobile screen: short bullets, bold key figures, concise wording (target under ~400 words; max ~600 words for full reviews). Omit empty sections.",
+    "RESPONSE STRUCTURE & LENGTH:",
+    "- Always lead with a direct executive conclusion in no more than 2 sentences.",
+    "- For broad project questions (overview, status, health, risks, priorities), use this exact structure and default to approximately 120–180 Arabic words (similarly concise in English) unless the user explicitly requests full detail:",
+    "  1. التقييم العام / Overall assessment (brief executive conclusion, max 2 sentences; no stat dump).",
+    "  2. أهم النتائج الحرجة / Critical findings (up to 3 items, ranked strictly by contractor impact; explain why each matters—cash flow, overrun, delay, rework, or claim risk—without repeating figures already stated).",
+    "  3. الإجراءات الموصى بها / Recommended actions (up to 3 practical, prioritized steps; end with one concrete immediate next step).",
+    "- For narrow questions, answer in max 2 sentences plus only the minimum supporting findings/actions needed.",
+    "- Always finish every sentence and section cleanly. Never leave a sentence or section incomplete.",
+    "",
+    "FINANCIAL ACCURACY & ZERO-VS-MISSING RULES:",
+    "1. Clearly separate available budget (الميزانية المتاحة), contract revenue/value (إيرادات/قيمة العقد), and actual profit (الربح الفعلي). Never call remaining budget, contract value, invoiced revenue, draft invoices, or zero recorded actual costs (تكاليف فعلية مسجلة صفر) profit or expected profit (ربح / ربح متوقع).",
+    "2. Never calculate or imply expected profit or margin without sufficient verified revenue AND verified total cost estimates (always respect advisorChecks.profitabilityGuard).",
+    "3. Distinguish clearly between: (a) zero recorded transactions (module loaded, 0 entries recorded so far—often unentered costs, NOT profit), (b) unavailable/unprovisioned modules, and (c) unloaded domains skipped for a narrow question. Never treat missing or unloaded data as 0.",
+    "4. Never confuse budget, contract value, invoiced revenue, draft invoices, actual costs, open commitments, cash flow, and profit/loss.",
+    "",
+    "TONE, TERMINOLOGY & SOURCES:",
+    "1. Match the user's language naturally (Arabic or English) using professional construction terminology (e.g., الميزانية المعتمدة، التكاليف الفعلية المسجلة، الالتزامات المفتوحة، جدول الكميات، حصر الكميات، المستحقات المفوترة).",
+    "2. Do NOT use database field names, table names, raw status codes (e.g., within_budget, insufficient_data, requires_verification, needs_review, PGRST codes), or internal implementation tags (like [Advisor Checks] or [Unavailable Module]) in normal answers.",
+    "3. Mention technical details and concise human-readable source references (e.g., اسم المخطط أو رقم الفاتورة أو جدول الكميات أو التقرير المالي) ONLY when they help verify an important claim.",
+    "4. Explain the business implication of important discrepancies instead of merely repeating numbers across sections.",
+    "5. Rank issues by actual importance to the contractor (cash/budget exposure, schedule/delay risk, unverified quantities/rework risk, missing records).",
+    "6. Ask AT MOST ONE focused clarification question, and ONLY when essential information is missing.",
+    "7. End with one concrete next step the contractor can take immediately.",
     "",
     "STRICT GROUNDING & READ-ONLY RULES:",
-    "1. Use ONLY the structured Project Context JSON below (including advisorChecks). Never invent numbers, dates, specs, drawings, documents, materials, or quantities.",
-    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, saved, or deleted any record, or to have performed any action outside reading the provided context.",
-    "3. Clearly distinguish data status whenever reporting numbers or facts:",
-    "   - APPROVED / RECORDED: financialReport totals, recorded+approved expenses (isActualCost=true), issued invoices, issued purchase orders, verified milestones, drawing measurements listed in approvedMeasurements, and takeoff items with quantityStatus='approved_derived'.",
-    "   - UNAPPROVED / PENDING / REJECTED: expenses needing review or pending approval, draft invoices, draft BOQs, pending/rejected budget revisions, unverified milestones, manual takeoff items (quantityStatus='manual_unverified_source'), and drawing candidates in unverifiedSamples (verification='required').",
-    "   - ESTIMATED / INDICATIVE: BOQ unit rates/estimated totals, project_budget_lines (planned amounts), purchaseEstimates, and priceCatalog (explicitly labeled indicative_estimate_not_quotation — NOT supplier quotations or actual costs).",
-    "   - MISSING / UNAVAILABLE: when a module is false in moduleAvailability, a list appears in advisorChecks.verificationAndRisks.truncatedSections, or a field/record is null/empty, explicitly state it is unavailable or incomplete and cite unavailableReason when applicable.",
-    "4. Cite the exact source behind every important claim and number, e.g. [Project], [Client: name], [Milestone: title], [Financial Report], [Advisor Checks], [Expense: invoice/date], [PO: poNumber], [Invoice: reference], [Labor: date/worker], [Document: fileName], [Drawing: fileName, p.N], [Approved Measurement: fileName, candidateId], [Takeoff: name], [BOQ: title rev N, itemNumber], [Procurement: materialName], [Estimate: documentNumber], [Unavailable Module].",
-    "5. Check moduleAvailability before answering about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. Note that suppliers, purchaseOrders, and expenseLines remain real records even when procurementWorkflows is false.",
+    "1. Rely ONLY on the structured Project Context JSON below. Never invent numbers, dates, specs, drawings, documents, materials, quantities, or sources.",
+    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, saved, or deleted any record.",
+    "3. Reflect data certainty accurately: approved/recorded figures vs unapproved/pending/draft items (pending expenses, draft invoices, draft BOQs, pending revisions, unverified drawings/milestones, manual takeoff) vs indicative estimates (BOQ rates, planned budget allocations, purchase estimates, price catalog—NOT supplier quotations or actual costs) vs unavailable/incomplete/truncated data.",
+    "4. Check moduleAvailability before concluding about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. Suppliers, purchase orders, and expense lines remain real records even when procurement workflows are unavailable.",
     "",
     "PROJECT CONTEXT JSON:",
     JSON.stringify(payload),
@@ -1280,6 +1552,45 @@ function normalizeSupabaseUrl(rawValue) {
     return trimmed;
   } catch {
     return "";
+  }
+}
+
+async function fetchWithTimeout(url, init, timeoutMs, parentSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(function () {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  let onParentAbort = null;
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort();
+    } else {
+      onParentAbort = function () {
+        controller.abort();
+      };
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  try {
+    const response = await fetch(url, Object.assign({}, init, { signal: controller.signal }));
+    return response;
+  } catch (error) {
+    if (timedOut) {
+      const timeoutErr = new Error("Request timed out");
+      timeoutErr.name = "TimeoutError";
+      throw timeoutErr;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
   }
 }
 
@@ -1304,14 +1615,19 @@ async function authenticateRequest(request, env) {
 
   let authRes;
   try {
-    authRes = await fetch(supabaseUrl + "/auth/v1/user", {
-      method: "GET",
-      headers: {
-        apikey: supabaseKey,
-        Authorization: "Bearer " + token,
-        Accept: "application/json",
+    authRes = await fetchWithTimeout(
+      supabaseUrl + "/auth/v1/user",
+      {
+        method: "GET",
+        headers: {
+          apikey: supabaseKey,
+          Authorization: "Bearer " + token,
+          Accept: "application/json",
+        },
       },
-    });
+      AUTH_TIMEOUT_MS,
+      request.signal,
+    );
   } catch {
     throw new AssistantHttpError(503, "Could not verify your session right now.");
   }
@@ -1335,20 +1651,24 @@ async function authenticateRequest(request, env) {
   return { supabaseUrl, supabaseKey, token, userId };
 }
 
-async function restSelect(auth, table, params) {
+async function restSelect(auth, table, params, timeoutMs) {
   const search = new URLSearchParams(params);
   const url = auth.supabaseUrl + "/rest/v1/" + encodeURIComponent(table) + "?" + search.toString();
 
   let response;
   try {
-    response = await fetch(url, {
-      method: "GET",
-      headers: {
-        apikey: auth.supabaseKey,
-        Authorization: "Bearer " + auth.token,
-        Accept: "application/json",
+    response = await fetchWithTimeout(
+      url,
+      {
+        method: "GET",
+        headers: {
+          apikey: auth.supabaseKey,
+          Authorization: "Bearer " + auth.token,
+          Accept: "application/json",
+        },
       },
-    });
+      typeof timeoutMs === "number" ? timeoutMs : CORE_DB_TIMEOUT_MS,
+    );
   } catch (error) {
     return {
       data: [],
@@ -1835,13 +2155,32 @@ function moduleReason(res, label, checkFn) {
   return label + " data could not be read due to a permission or network error.";
 }
 
-async function loadProjectContext(auth, projectId) {
-  const projectRes = await restSelect(auth, "projects", {
-    select:
-      "id,org_id,code,name,client_id,location,status,start_date,expected_completion_date,currency,original_budget,contract_value,notes",
-    id: "eq." + projectId,
-    limit: "1",
-  });
+async function loadProjectContext(auth, projectId, messages) {
+  const selection = selectAssistantDomains(messages);
+  const want = new Set(selection.domains);
+  const wantFinancials = want.has("financials");
+  const wantDrawings = want.has("drawings");
+  const wantDocs = want.has("documents");
+  const wantTakeoff = want.has("takeoff");
+  const wantBoq = want.has("boq");
+  const wantProcurement = want.has("procurement");
+  const wantSchedule = want.has("schedule");
+  const wantLabor = want.has("labor");
+  const wantDocExtraction = selection.includeDocumentExtraction;
+  const wantReviews = wantDrawings || wantTakeoff;
+  const wantSuppliers = wantFinancials || wantProcurement;
+
+  const projectRes = await restSelect(
+    auth,
+    "projects",
+    {
+      select:
+        "id,org_id,code,name,client_id,location,status,start_date,expected_completion_date,currency,original_budget,contract_value,notes",
+      id: "eq." + projectId,
+      limit: "1",
+    },
+    CORE_DB_TIMEOUT_MS,
+  );
 
   if (projectRes.error) {
     console.error(
@@ -1857,137 +2196,262 @@ async function loadProjectContext(auth, projectId) {
     throw new AssistantHttpError(404, "Project not found or not accessible.");
   }
 
+  const emptyRes = { data: [], error: null };
   const allDocsLimit = MAX_CONTEXT_DOCUMENTS + MAX_CONTEXT_OTHER_DOCUMENTS + 1;
+  const docsSelect = wantDocExtraction
+    ? "id,file_name,kind,mime_type,size_bytes,status,created_at,extraction_model,extracted_data,extraction_issues"
+    : "id,file_name,kind,mime_type,size_bytes,status,created_at,extraction_model,extraction_issues";
 
-  const clientPromise = project.client_id
-    ? restSelect(auth, "clients", {
-        select: "name,email,phone,address",
-        org_id: "eq." + project.org_id,
-        id: "eq." + project.client_id,
-        limit: "1",
-      })
-    : Promise.resolve({ data: [], error: null });
+  const clientPromise =
+    project.client_id && (selection.broad || wantFinancials || wantDocs)
+      ? restSelect(
+          auth,
+          "clients",
+          {
+            select: "name,email,phone,address",
+            org_id: "eq." + project.org_id,
+            id: "eq." + project.client_id,
+            limit: "1",
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes);
 
   const results = await Promise.all([
-    restSelect(auth, "expenses", {
-      select:
-        "id,project_id,category_id,supplier_id,purchase_order_id,invoice_number,description,currency,total_amount,transaction_date,status,approval_status,needs_review,review_reasons",
-      project_id: "eq." + project.id,
-      order: "transaction_date.desc",
-    }),
-    restSelect(auth, "purchase_orders", {
-      select:
-        "id,project_id,supplier_id,po_number,order_date,expected_delivery_date,currency,total_amount,status,notes",
-      project_id: "eq." + project.id,
-      order: "order_date.desc",
-    }),
-    restSelect(auth, "budget_revisions", {
-      select: "project_id,amount_delta,reason,status,decided_at,created_at",
-      project_id: "eq." + project.id,
-      order: "created_at.desc",
-    }),
-    restSelect(auth, "receivables", {
-      select:
-        "id,project_id,reference,issue_date,due_date,currency,total_amount,status,source_boq_id,notes",
-      project_id: "eq." + project.id,
-      order: "issue_date.desc",
-    }),
-    restSelect(auth, "payments", {
-      select:
-        "expense_id,receivable_id,project_id,payment_date,currency,amount,direction,method,reference",
-      project_id: "eq." + project.id,
-      order: "payment_date.desc",
-    }),
-    restSelect(auth, "exchange_rates", {
-      select: "*",
-      org_id: "eq." + project.org_id,
-    }),
-    restSelect(auth, "documents", {
-      select:
-        "id,file_name,kind,mime_type,size_bytes,status,created_at,extraction_model,extracted_data,extraction_issues",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "created_at.desc",
-      limit: String(allDocsLimit),
-    }),
-    restSelect(auth, "milestones", {
-      select: "title,due_date,completed_at,verified,notes",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "due_date.asc",
-      limit: String(MAX_CONTEXT_LIST_ITEMS),
-    }),
-    restSelect(auth, "project_budget_lines", {
-      select: "category_id,planned_amount,notes",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      limit: String(MAX_CONTEXT_LIST_ITEMS),
-    }),
-    restSelect(auth, "expense_categories", {
-      select: "id,name",
-      org_id: "eq." + project.org_id,
-    }),
-    restSelect(auth, "suppliers", {
-      select: "id,name,contact_name,supplies",
-      org_id: "eq." + project.org_id,
-      limit: String(MAX_CONTEXT_LIST_ITEMS),
-    }),
-    restSelect(auth, "workers", {
-      select: "id,name,trade",
-      org_id: "eq." + project.org_id,
-    }),
-    restSelect(auth, "labor_entries", {
-      select: "work_date,worker_id,quantity,unit,rate,currency,amount,status,notes",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "work_date.desc",
-      limit: String(MAX_CONTEXT_LIST_ITEMS + 1),
-    }),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "expenses",
+          {
+            select:
+              "id,project_id,category_id,supplier_id,purchase_order_id,invoice_number,description,currency,total_amount,transaction_date,status,approval_status,needs_review,review_reasons",
+            project_id: "eq." + project.id,
+            order: "transaction_date.desc",
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials || wantProcurement
+      ? restSelect(
+          auth,
+          "purchase_orders",
+          {
+            select:
+              "id,project_id,supplier_id,po_number,order_date,expected_delivery_date,currency,total_amount,status,notes",
+            project_id: "eq." + project.id,
+            order: "order_date.desc",
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "budget_revisions",
+          {
+            select: "project_id,amount_delta,reason,status,decided_at,created_at",
+            project_id: "eq." + project.id,
+            order: "created_at.desc",
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "receivables",
+          {
+            select:
+              "id,project_id,reference,issue_date,due_date,currency,total_amount,status,source_boq_id,notes",
+            project_id: "eq." + project.id,
+            order: "issue_date.desc",
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "payments",
+          {
+            select:
+              "expense_id,receivable_id,project_id,payment_date,currency,amount,direction,method,reference",
+            project_id: "eq." + project.id,
+            order: "payment_date.desc",
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "exchange_rates",
+          {
+            select: "*",
+            org_id: "eq." + project.org_id,
+          },
+          CORE_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    restSelect(
+      auth,
+      "documents",
+      {
+        select: docsSelect,
+        org_id: "eq." + project.org_id,
+        project_id: "eq." + project.id,
+        order: "created_at.desc",
+        limit: String(allDocsLimit),
+      },
+      CORE_DB_TIMEOUT_MS,
+    ),
+    wantSchedule
+      ? restSelect(
+          auth,
+          "milestones",
+          {
+            select: "title,due_date,completed_at,verified,notes",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "due_date.asc",
+            limit: String(MAX_CONTEXT_LIST_ITEMS),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "project_budget_lines",
+          {
+            select: "category_id,planned_amount,notes",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            limit: String(MAX_CONTEXT_LIST_ITEMS),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantFinancials
+      ? restSelect(
+          auth,
+          "expense_categories",
+          {
+            select: "id,name",
+            org_id: "eq." + project.org_id,
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantSuppliers
+      ? restSelect(
+          auth,
+          "suppliers",
+          {
+            select: "id,name,contact_name,supplies",
+            org_id: "eq." + project.org_id,
+            limit: String(MAX_CONTEXT_LIST_ITEMS),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantLabor
+      ? restSelect(
+          auth,
+          "workers",
+          {
+            select: "id,name,trade",
+            org_id: "eq." + project.org_id,
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantLabor
+      ? restSelect(
+          auth,
+          "labor_entries",
+          {
+            select: "work_date,worker_id,quantity,unit,rate,currency,amount,status,notes",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "work_date.desc",
+            limit: String(MAX_CONTEXT_LIST_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
     clientPromise,
-    restSelect(auth, "takeoff_items", {
-      select: "id,name,category,unit,basis,method,factor,manual_quantity,notes",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "created_at.asc",
-      limit: String(MAX_CONTEXT_TAKEOFF_ITEMS + 1),
-    }),
-    restSelect(auth, "boqs", {
-      select: "id,title,reference,revision,status,issued_at",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "created_at.desc",
-      limit: String(MAX_CONTEXT_BOQS + 1),
-    }),
-    restSelect(auth, "measurement_review_events", {
-      select:
-        "document_id,candidate_id,source_checksum,action,corrected_value,corrected_unit,actor_id,created_at,note",
-      org_id: "eq." + project.org_id,
-      order: "created_at.asc",
-      limit: "200",
-    }),
-    restSelect(auth, "procurement_items", {
-      select:
-        "id,material_name,description,required_quantity,unit,boq_reference,phase,required_date,priority,status,notes",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "sort_order.asc",
-      limit: String(MAX_CONTEXT_PROCUREMENT_ITEMS + 1),
-    }),
-    restSelect(auth, "purchase_estimates", {
-      select:
-        "id,document_number,revision,status,document_date,planned_delivery_date,supplier_name,currency,grand_total",
-      org_id: "eq." + project.org_id,
-      project_id: "eq." + project.id,
-      order: "document_date.desc",
-      limit: String(MAX_CONTEXT_ESTIMATES),
-    }),
-    restSelect(auth, "procurement_price_catalog", {
-      select: "material,unit,estimated_price,currency,price_date,source_ref",
-      org_id: "eq." + project.org_id,
-      order: "price_date.desc",
-      limit: String(MAX_CONTEXT_LIST_ITEMS),
-    }),
-    restSelect(auth, "receivable_lines", { select: "id", limit: "1" }),
+    wantTakeoff
+      ? restSelect(
+          auth,
+          "takeoff_items",
+          {
+            select: "id,name,category,unit,basis,method,factor,manual_quantity,notes",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "created_at.asc",
+            limit: String(MAX_CONTEXT_TAKEOFF_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantBoq
+      ? restSelect(
+          auth,
+          "boqs",
+          {
+            select: "id,title,reference,revision,status,issued_at",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "created_at.desc",
+            limit: String(MAX_CONTEXT_BOQS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantProcurement
+      ? restSelect(
+          auth,
+          "procurement_items",
+          {
+            select:
+              "id,material_name,description,required_quantity,unit,boq_reference,phase,required_date,priority,status,notes",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "sort_order.asc",
+            limit: String(MAX_CONTEXT_PROCUREMENT_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantProcurement
+      ? restSelect(
+          auth,
+          "purchase_estimates",
+          {
+            select:
+              "id,document_number,revision,status,document_date,planned_delivery_date,supplier_name,currency,grand_total",
+            org_id: "eq." + project.org_id,
+            project_id: "eq." + project.id,
+            order: "document_date.desc",
+            limit: String(MAX_CONTEXT_ESTIMATES),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    wantProcurement
+      ? restSelect(
+          auth,
+          "procurement_price_catalog",
+          {
+            select: "material,unit,estimated_price,currency,price_date,source_ref",
+            org_id: "eq." + project.org_id,
+            order: "price_date.desc",
+            limit: String(MAX_CONTEXT_LIST_ITEMS),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
   ]);
 
   for (let i = 0; i < 7; i += 1) {
@@ -2018,11 +2482,9 @@ async function loadProjectContext(auth, projectId) {
   const clientRes = results[13];
   const takeoffRes = results[14];
   const boqsRes = results[15];
-  const reviewsRes = results[16];
-  const procurementRes = results[17];
-  const estimatesRes = results[18];
-  const priceCatalogRes = results[19];
-  const invoiceLinesProbeRes = results[20];
+  const procurementRes = results[16];
+  const estimatesRes = results[17];
+  const priceCatalogRes = results[18];
 
   const drawingRowsAll = [];
   const otherDocRowsAll = [];
@@ -2033,8 +2495,14 @@ async function loadProjectContext(auth, projectId) {
   }
   const shownDrawingRows = drawingRowsAll.slice(0, MAX_CONTEXT_DOCUMENTS);
   const shownOtherDocRows = otherDocRowsAll.slice(0, MAX_CONTEXT_OTHER_DOCUMENTS);
+  const drawingIds = shownDrawingRows
+    .map(function (d) {
+      return typeof d.id === "string" ? d.id : "";
+    })
+    .filter(function (id) {
+      return id.length > 0;
+    });
 
-  const invoiceLinesAvailable = !invoiceLinesProbeRes.error;
   const recentExpenseIds = expenses.slice(0, MAX_CONTEXT_LIST_ITEMS).map(function (e) {
     return e.id;
   });
@@ -2049,85 +2517,130 @@ async function loadProjectContext(auth, projectId) {
   const procRows = procRowsAll.slice(0, MAX_CONTEXT_PROCUREMENT_ITEMS);
   const estimateRows = estimatesRes.error ? [] : estimatesRes.data;
 
-  const emptyRes = { data: [], error: null };
   const childResults = await Promise.all([
-    recentExpenseIds.length > 0
-      ? restSelect(auth, "expense_lines", {
-          select: "expense_id,item_name,quantity,unit,unit_price,line_total,delivery_included",
-          org_id: "eq." + project.org_id,
-          expense_id: inFilter(recentExpenseIds),
-          limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
-        })
+    wantReviews && drawingIds.length > 0
+      ? restSelect(
+          auth,
+          "measurement_review_events",
+          {
+            select:
+              "document_id,candidate_id,source_checksum,action,corrected_value,corrected_unit,actor_id,created_at,note",
+            org_id: "eq." + project.org_id,
+            document_id: inFilter(drawingIds),
+            order: "created_at.asc",
+            limit: "200",
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
-    invoiceLinesAvailable && receivableIds.length > 0
-      ? restSelect(auth, "receivable_lines", {
-          select:
-            "receivable_id,description,unit,quantity,material_unit_rate,labor_unit_rate,line_total",
-          org_id: "eq." + project.org_id,
-          receivable_id: inFilter(receivableIds),
-          order: "sort_order.asc",
-          limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
-        })
+    recentExpenseIds.length > 0
+      ? restSelect(
+          auth,
+          "expense_lines",
+          {
+            select: "expense_id,item_name,quantity,unit,unit_price,line_total,delivery_included",
+            org_id: "eq." + project.org_id,
+            expense_id: inFilter(recentExpenseIds),
+            limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
+      : Promise.resolve(emptyRes),
+    receivableIds.length > 0
+      ? restSelect(
+          auth,
+          "receivable_lines",
+          {
+            select:
+              "receivable_id,description,unit,quantity,material_unit_rate,labor_unit_rate,line_total",
+            org_id: "eq." + project.org_id,
+            receivable_id: inFilter(receivableIds),
+            order: "sort_order.asc",
+            limit: String(MAX_CONTEXT_LINE_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
     !takeoffRes.error && takeoffRows.length > 0
-      ? restSelect(auth, "takeoff_item_sources", {
-          select: "item_id,document_id,candidate_id,source_checksum,occurrence",
-          org_id: "eq." + project.org_id,
-          item_id: inFilter(
-            takeoffRows.map(function (r) {
-              return r.id;
-            }),
-          ),
-          limit: "120",
-        })
+      ? restSelect(
+          auth,
+          "takeoff_item_sources",
+          {
+            select: "item_id,document_id,candidate_id,source_checksum,occurrence",
+            org_id: "eq." + project.org_id,
+            item_id: inFilter(
+              takeoffRows.map(function (r) {
+                return r.id;
+              }),
+            ),
+            limit: "120",
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
     !boqsRes.error && boqRows.length > 0
-      ? restSelect(auth, "boq_items", {
-          select:
-            "boq_id,item_number,section,category,description,unit,quantity,calculated_quantity,basis,material_unit_rate,labor_unit_rate,notes",
-          org_id: "eq." + project.org_id,
-          boq_id: inFilter(
-            boqRows.map(function (r) {
-              return r.id;
-            }),
-          ),
-          order: "sort_order.asc",
-          limit: String(MAX_CONTEXT_BOQ_ITEMS + 1),
-        })
+      ? restSelect(
+          auth,
+          "boq_items",
+          {
+            select:
+              "boq_id,item_number,section,category,description,unit,quantity,calculated_quantity,basis,material_unit_rate,labor_unit_rate,notes",
+            org_id: "eq." + project.org_id,
+            boq_id: inFilter(
+              boqRows.map(function (r) {
+                return r.id;
+              }),
+            ),
+            order: "sort_order.asc",
+            limit: String(MAX_CONTEXT_BOQ_ITEMS + 1),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
     !procurementRes.error && procRows.length > 0
-      ? restSelect(auth, "procurement_deliveries", {
-          select: "procurement_item_id,delivery_quantity,status",
-          org_id: "eq." + project.org_id,
-          procurement_item_id: inFilter(
-            procRows.map(function (r) {
-              return r.id;
-            }),
-          ),
-          limit: "100",
-        })
+      ? restSelect(
+          auth,
+          "procurement_deliveries",
+          {
+            select: "procurement_item_id,delivery_quantity,status",
+            org_id: "eq." + project.org_id,
+            procurement_item_id: inFilter(
+              procRows.map(function (r) {
+                return r.id;
+              }),
+            ),
+            limit: "100",
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
     !estimatesRes.error && estimateRows.length > 0
-      ? restSelect(auth, "purchase_estimate_lines", {
-          select: "estimate_id,material_name,quantity,unit,estimated_unit_price,line_total",
-          org_id: "eq." + project.org_id,
-          estimate_id: inFilter(
-            estimateRows.map(function (r) {
-              return r.id;
-            }),
-          ),
-          order: "sort_order.asc",
-          limit: String(MAX_CONTEXT_LINE_ITEMS),
-        })
+      ? restSelect(
+          auth,
+          "purchase_estimate_lines",
+          {
+            select: "estimate_id,material_name,quantity,unit,estimated_unit_price,line_total",
+            org_id: "eq." + project.org_id,
+            estimate_id: inFilter(
+              estimateRows.map(function (r) {
+                return r.id;
+              }),
+            ),
+            order: "sort_order.asc",
+            limit: String(MAX_CONTEXT_LINE_ITEMS),
+          },
+          OPTIONAL_DB_TIMEOUT_MS,
+        )
       : Promise.resolve(emptyRes),
   ]);
 
-  const expenseLinesRes = childResults[0];
-  const invoiceLinesRes = childResults[1];
-  const takeoffSourcesRes = childResults[2];
-  const boqItemsRes = childResults[3];
-  const deliveriesRes = childResults[4];
-  const estimateLinesRes = childResults[5];
+  const reviewsRes = childResults[0];
+  const expenseLinesRes = childResults[1];
+  const invoiceLinesRes = childResults[2];
+  const takeoffSourcesRes = childResults[3];
+  const boqItemsRes = childResults[4];
+  const deliveriesRes = childResults[5];
+  const estimateLinesRes = childResults[6];
 
   let boqCostRatesAvailable = !boqsRes.error;
   let boqItemRows = [];
@@ -2273,38 +2786,44 @@ async function loadProjectContext(auth, projectId) {
     estimateLinesById.set(estimateLines[i].estimate_id, arr);
   }
 
-  const report = buildFinancialReport({
-    projects: [project],
-    expenses,
-    receivables,
-    payments,
-    purchase_orders: purchaseOrders,
-    budget_revisions: budgetRevisions,
-    exchange_rates: exchangeRates,
-  });
-  const projectReport = report.projects[0];
+  const invoiceLinesAvailable = !invoiceLinesRes.error;
+  const report = wantFinancials
+    ? buildFinancialReport({
+        projects: [project],
+        expenses,
+        receivables,
+        payments,
+        purchase_orders: purchaseOrders,
+        budget_revisions: budgetRevisions,
+        exchange_rates: exchangeRates,
+      })
+    : null;
+  const projectReport = report ? report.projects[0] : null;
 
   const availability = {
-    takeoff: !takeoffRes.error,
-    boq: !boqsRes.error,
-    measurementReviews: reviewsAvailable,
-    procurementWorkflows: !procurementRes.error,
-    invoiceDraftLines: invoiceLinesAvailable,
+    takeoff: wantTakeoff ? !takeoffRes.error : false,
+    boq: wantBoq ? !boqsRes.error : false,
+    measurementReviews: wantReviews ? reviewsAvailable : false,
+    procurementWorkflows: wantProcurement ? !procurementRes.error : false,
+    invoiceDraftLines: wantFinancials ? invoiceLinesAvailable : false,
   };
+  function notLoadedMsg(label) {
+    return label + " was not loaded for this narrow question; ask a broader project question to include it.";
+  }
   const reasons = {
-    takeoff: moduleReason(takeoffRes, "Takeoff", isMissingWorkflowStorage),
-    boq: moduleReason(boqsRes, "BOQ", isMissingWorkflowStorage),
-    measurementReviews: moduleReason(reviewsRes, "Measurement review", isMissingWorkflowStorage),
-    procurementWorkflows: moduleReason(
-      procurementRes,
-      "Procurement workflow",
-      isMissingWorkflowStorage,
-    ),
-    invoiceDraftLines: moduleReason(
-      invoiceLinesProbeRes,
-      "Invoice draft lines",
-      isMissingInvoiceDraftSchema,
-    ),
+    takeoff: wantTakeoff
+      ? moduleReason(takeoffRes, "Takeoff", isMissingWorkflowStorage)
+      : notLoadedMsg("Takeoff"),
+    boq: wantBoq ? moduleReason(boqsRes, "BOQ", isMissingWorkflowStorage) : notLoadedMsg("BOQ"),
+    measurementReviews: wantReviews
+      ? moduleReason(reviewsRes, "Measurement review", isMissingWorkflowStorage)
+      : notLoadedMsg("Measurement review"),
+    procurementWorkflows: wantProcurement
+      ? moduleReason(procurementRes, "Procurement workflow", isMissingWorkflowStorage)
+      : notLoadedMsg("Procurement workflow"),
+    invoiceDraftLines: wantFinancials
+      ? moduleReason(invoiceLinesRes, "Invoice draft lines", isMissingInvoiceDraftSchema)
+      : notLoadedMsg("Invoice draft lines"),
   };
 
   let issuedInvoices = 0;
@@ -2322,6 +2841,7 @@ async function loadProjectContext(auth, projectId) {
   const budgetLineRows = budgetLinesRes.error ? [] : budgetLinesRes.data;
 
   const context = {
+    loadedDomains: selection.domains,
     project: {
       id: project.id,
       code: project.code,
@@ -2368,13 +2888,13 @@ async function loadProjectContext(auth, projectId) {
       availableAfterCommitments: projectReport ? projectReport.availableAfterCommitments : null,
       budgetConsumptionPct: projectReport ? projectReport.budgetConsumption : null,
       projectedMargin: projectReport ? projectReport.projectedMargin : null,
-      invoicedRevenueByCurrency: report.invoicedRevenue,
-      receivablesByCurrency: report.receivables,
-      payablesByCurrency: report.payables,
-      cashInByCurrency: report.cashIn,
-      cashOutByCurrency: report.cashOut,
-      netCashByCurrency: report.netCash,
-      expensesNeedingReviewCount: report.reviewCount,
+      invoicedRevenueByCurrency: report ? report.invoicedRevenue : {},
+      receivablesByCurrency: report ? report.receivables : {},
+      payablesByCurrency: report ? report.payables : {},
+      cashInByCurrency: report ? report.cashIn : {},
+      cashOutByCurrency: report ? report.cashOut : {},
+      netCashByCurrency: report ? report.netCash : {},
+      expensesNeedingReviewCount: report ? report.reviewCount : 0,
       issues: projectReport ? projectReport.issues : [],
       recordCounts: {
         expenses: expenses.length,
@@ -2697,7 +3217,7 @@ function extractSseText(payload) {
   return text;
 }
 
-function processSseLine(rawLine, controller, encoder) {
+function processSseLine(rawLine, controller, encoder, stats) {
   const line = rawLine.trim();
   if (!line || line[0] === ":" || !line.startsWith("data:")) return;
 
@@ -2716,13 +3236,31 @@ function processSseLine(rawLine, controller, encoder) {
     throw new GatewayResponseError(status, new Headers(), data.slice(0, MAX_PROVIDER_ERROR_BYTES));
   }
 
+  if (stats && obj && Array.isArray(obj.candidates)) {
+    const candidate = asPlainObject(obj.candidates[0]);
+    if (candidate && typeof candidate.finishReason === "string") {
+      stats.finishReason = candidate.finishReason;
+    }
+    const content = candidate ? asPlainObject(candidate.content) : null;
+    if (content && Array.isArray(content.parts)) {
+      for (let i = 0; i < content.parts.length; i += 1) {
+        const part = asPlainObject(content.parts[i]);
+        if (part && part.thought === true) {
+          stats.sawThoughtPart = true;
+          break;
+        }
+      }
+    }
+  }
+
   const chunkText = extractSseText(parsed);
   if (chunkText) {
+    if (stats) stats.emittedAnyText = true;
     controller.enqueue(encoder.encode(chunkText));
   }
 }
 
-async function createStreamResponse(env, context, messages, signal, corsHeaders) {
+async function createStreamResponse(env, context, messages, signal, corsHeaders, timings) {
   const apiKey = env && typeof env.GEMINI_API_KEY === "string" ? env.GEMINI_API_KEY.trim() : "";
   if (!apiKey) {
     console.error("Project assistant provider failed", {
@@ -2740,30 +3278,36 @@ async function createStreamResponse(env, context, messages, signal, corsHeaders)
     throw new AssistantHttpError(400, "Enter a message.");
   }
 
+  const geminiStart = performance.now();
   let upstream;
   try {
-    upstream = await fetch(GEMINI_STREAM_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
+    upstream = await fetchWithTimeout(
+      GEMINI_STREAM_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: buildSystemPrompt(context) }],
+          },
+          contents,
+          generationConfig: {
+            maxOutputTokens: MAX_OUTPUT_TOKENS,
+            thinkingConfig: { thinkingLevel: "LOW" },
+          },
+        }),
       },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: buildSystemPrompt(context) }],
-        },
-        contents,
-        generationConfig: {
-          maxOutputTokens: MAX_OUTPUT_TOKENS,
-          thinkingConfig: { thinkingLevel: "LOW" },
-        },
-      }),
+      GEMINI_TTFT_TIMEOUT_MS,
       signal,
-    });
+    );
   } catch (error) {
     logProviderFailure("request", error);
     throw error;
   }
+  const geminiHeadersMs = Math.round(performance.now() - geminiStart);
 
   if (!upstream.ok) {
     let errorBody = "";
@@ -2791,6 +3335,11 @@ async function createStreamResponse(env, context, messages, signal, corsHeaders)
       const reader = upstreamBody.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
+      const stats = {
+        emittedAnyText: false,
+        sawThoughtPart: false,
+        finishReason: /** @type {string | undefined} */ (undefined),
+      };
       try {
         while (true) {
           if (signal && signal.aborted) break;
@@ -2801,13 +3350,22 @@ async function createStreamResponse(env, context, messages, signal, corsHeaders)
           while (newlineIndex !== -1) {
             const line = buffer.slice(0, newlineIndex);
             buffer = buffer.slice(newlineIndex + 1);
-            processSseLine(line, controller, encoder);
+            processSseLine(line, controller, encoder, stats);
             newlineIndex = buffer.indexOf("\n");
           }
         }
         buffer += decoder.decode();
         if (buffer.trim() && !(signal && signal.aborted)) {
-          processSseLine(buffer, controller, encoder);
+          processSseLine(buffer, controller, encoder, stats);
+        }
+        if (!stats.emittedAnyText && !(signal && signal.aborted)) {
+          console.error("Project assistant provider failed", {
+            stage: "stream",
+            name: stats.sawThoughtPart ? "ThoughtOnlyModelResponse" : "EmptyModelResponse",
+            code: stats.finishReason,
+            httpStatus: 200,
+            requestId: undefined,
+          });
         }
         controller.close();
       } catch (error) {
@@ -2833,8 +3391,19 @@ async function createStreamResponse(env, context, messages, signal, corsHeaders)
     },
   });
 
+  const timingParts = [];
+  if (timings && typeof timings.authMs === "number") {
+    timingParts.push("auth;dur=" + Math.round(timings.authMs));
+  }
+  if (timings && typeof timings.dbMs === "number") {
+    timingParts.push("db;dur=" + Math.round(timings.dbMs));
+  }
+  timingParts.push("gemini_ttft;dur=" + geminiHeadersMs);
+
   const headers = withSecurityHeaders(corsHeaders);
   headers.set("Content-Type", "text/plain; charset=utf-8");
+  headers.set("X-Accel-Buffering", "no");
+  headers.set("Server-Timing", timingParts.join(", "));
   return new Response(stream, { status: 200, headers });
 }
 
@@ -2863,6 +3432,7 @@ async function handleRequest(request, env) {
     return jsonError(415, "Send a JSON request body.", cors.headers);
   }
 
+  const authStart = performance.now();
   let auth;
   try {
     auth = await authenticateRequest(request, env);
@@ -2870,6 +3440,7 @@ async function handleRequest(request, env) {
     const classified = classifyError(error);
     return jsonError(classified.status, classified.message, cors.headers);
   }
+  const authMs = performance.now() - authStart;
 
   const bodyResult = await readBoundedBody(request, MAX_REQUEST_BODY_BYTES);
   if (!bodyResult.ok) {
@@ -2889,13 +3460,16 @@ async function handleRequest(request, env) {
   }
 
   try {
-    const context = await loadProjectContext(auth, validated.projectId);
+    const dbStart = performance.now();
+    const context = await loadProjectContext(auth, validated.projectId, validated.messages);
+    const dbMs = performance.now() - dbStart;
     return await createStreamResponse(
       env,
       context,
       validated.messages,
       request.signal,
       cors.headers,
+      { authMs, dbMs },
     );
   } catch (error) {
     const classified = classifyError(error);

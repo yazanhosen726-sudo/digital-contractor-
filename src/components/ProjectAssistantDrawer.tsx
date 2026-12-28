@@ -26,7 +26,48 @@ const ASSISTANT_STARTER_PROMPTS = [
   'Which project modules are currently unavailable?',
 ] as const;
 
-type ChatEntry = AssistantMessage & { id: string };
+type ChatEntry = AssistantMessage & {
+  id: string;
+  status?: 'streaming' | 'complete' | 'aborted';
+};
+
+/**
+ * Builds the request history from completed alternating user/assistant pairs
+ * followed by the newly submitted user message.
+ * Unanswered or interrupted prior user turns stay visible in the UI with their
+ * error/status message, but are excluded here so Gemini never merges two
+ * separate user turns into one combined prompt.
+ */
+function buildConversationHistory(
+  existingEntries: ChatEntry[],
+  nextUserEntry: ChatEntry,
+): AssistantMessage[] {
+  const paired: AssistantMessage[] = [];
+  for (let i = 0; i < existingEntries.length - 1; i += 1) {
+    const userMsg = existingEntries[i];
+    const assistantMsg = existingEntries[i + 1];
+    if (
+      userMsg &&
+      assistantMsg &&
+      userMsg.role === 'user' &&
+      assistantMsg.role === 'assistant' &&
+      assistantMsg.status === 'complete' &&
+      assistantMsg.content.trim().length > 0
+    ) {
+      paired.push({ role: 'user', content: userMsg.content });
+      paired.push({ role: 'assistant', content: assistantMsg.content });
+      i += 1;
+    }
+  }
+
+  const combined: AssistantMessage[] = [
+    ...paired,
+    { role: 'user', content: nextUserEntry.content },
+  ];
+  const trimmed = combined.slice(-MAX_HISTORY_MESSAGES);
+  const firstUserIdx = trimmed.findIndex((item) => item.role === 'user');
+  return firstUserIdx === -1 ? [{ role: 'user', content: nextUserEntry.content }] : trimmed.slice(firstUserIdx);
+}
 
 type ProjectAssistantController = {
   entries: ChatEntry[];
@@ -49,47 +90,95 @@ function statusErrorMessage(status: number, serverMessage: string | null, t: (te
 
 function useProjectAssistant(projectId: string): ProjectAssistantController {
   const { t } = useLanguage();
-  const [entries, setEntries] = useState<ChatEntry[]>([]);
+  const [entries, setEntriesState] = useState<ChatEntry[]>([]);
   const [draft, setDraft] = useState('');
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const entriesRef = useRef<ChatEntry[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const projectIdRef = useRef(projectId);
+
+  const updateEntries = useCallback((updater: (prev: ChatEntry[]) => ChatEntry[]) => {
+    const next = updater(entriesRef.current);
+    entriesRef.current = next;
+    setEntriesState(next);
+  }, []);
 
   useEffect(() => {
     return () => {
+      requestSeqRef.current += 1;
+      inFlightRef.current = false;
       abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
   const stopStreaming = useCallback(() => {
+    requestSeqRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
+    inFlightRef.current = false;
+    updateEntries((prev) =>
+      prev
+        .map((item) =>
+          item.role === 'assistant' && item.status === 'streaming'
+            ? item.content.trim().length > 0
+              ? { ...item, status: 'aborted' as const }
+              : null
+            : item,
+        )
+        .filter((item): item is ChatEntry => item !== null),
+    );
     setStreaming(false);
-  }, []);
+  }, [updateEntries]);
 
   const clearConversation = useCallback(() => {
-    stopStreaming();
-    setEntries([]);
+    requestSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    inFlightRef.current = false;
+    entriesRef.current = [];
+    setEntriesState([]);
+    setStreaming(false);
     setError(null);
-  }, [stopStreaming]);
+  }, []);
+
+  useEffect(() => {
+    if (projectIdRef.current !== projectId) {
+      projectIdRef.current = projectId;
+      clearConversation();
+      setDraft('');
+    }
+  }, [projectId, clearConversation]);
 
   const sendMessage = useCallback(
     async (rawText: string) => {
       const content = rawText.trim();
-      if (!content || streaming) return;
+      if (!content || inFlightRef.current) return;
       if (content.length > MAX_MESSAGE_CHARS) {
         setError(t('Message is too long.'));
         return;
       }
 
+      inFlightRef.current = true;
+      const myRequestId = ++requestSeqRef.current;
+      const requestProjectId = projectId;
+      const isActive = () =>
+        requestSeqRef.current === myRequestId && projectIdRef.current === requestProjectId;
+
       setError(null);
       const userEntry: ChatEntry = { id: crypto.randomUUID(), role: 'user', content };
       const assistantId = crypto.randomUUID();
-      const historyForRequest = [...entries, userEntry]
-        .slice(-MAX_HISTORY_MESSAGES)
-        .map(({ role, content: text }) => ({ role, content: text }));
+      const historyForRequest = buildConversationHistory(entriesRef.current, userEntry);
 
-      setEntries((prev) => [...prev, userEntry, { id: assistantId, role: 'assistant', content: '' }]);
+      updateEntries((prev) => [
+        ...prev,
+        userEntry,
+        { id: assistantId, role: 'assistant', content: '', status: 'streaming' },
+      ]);
       setDraft('');
       setStreaming(true);
 
@@ -98,9 +187,11 @@ function useProjectAssistant(projectId: string): ProjectAssistantController {
 
       try {
         const { data: sessionData } = await supabase.auth.getSession();
+        if (!isActive()) return;
+
         const token = sessionData.session?.access_token;
         if (!token) {
-          setEntries((prev) => prev.filter((item) => item.id !== assistantId));
+          updateEntries((prev) => prev.filter((item) => item.id !== assistantId));
           setError(t('Sign in again to use the project assistant.'));
           return;
         }
@@ -111,9 +202,10 @@ function useProjectAssistant(projectId: string): ProjectAssistantController {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ projectId, messages: historyForRequest }),
+          body: JSON.stringify({ projectId: requestProjectId, messages: historyForRequest }),
           signal: controller.signal,
         });
+        if (!isActive()) return;
 
         if (!response.ok) {
           let serverMessage: string | null = null;
@@ -123,13 +215,14 @@ function useProjectAssistant(projectId: string): ProjectAssistantController {
           } catch {
             serverMessage = null;
           }
-          setEntries((prev) => prev.filter((item) => item.id !== assistantId));
+          if (!isActive()) return;
+          updateEntries((prev) => prev.filter((item) => item.id !== assistantId));
           setError(statusErrorMessage(response.status, serverMessage, t));
           return;
         }
 
         if (!response.body) {
-          setEntries((prev) => prev.filter((item) => item.id !== assistantId));
+          updateEntries((prev) => prev.filter((item) => item.id !== assistantId));
           setError(t('The AI assistant could not answer right now. Please try again.'));
           return;
         }
@@ -137,39 +230,92 @@ function useProjectAssistant(projectId: string): ProjectAssistantController {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let accumulated = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          accumulated += decoder.decode(value, { stream: true });
-          const snapshot = accumulated;
-          setEntries((prev) =>
-            prev.map((item) => (item.id === assistantId ? { ...item, content: snapshot } : item)),
+        let hasRenderedFirstChunk = false;
+        let rafId: number | null = null;
+
+        const commitSnapshot = (text: string, status: ChatEntry['status'] = 'streaming') => {
+          if (!isActive()) return;
+          updateEntries((prev) =>
+            prev.map((item) => (item.id === assistantId ? { ...item, content: text, status } : item)),
           );
+        };
+
+        const cancelPendingFrame = () => {
+          if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+        };
+
+        try {
+          while (true) {
+            if (!isActive()) break;
+            const { done, value } = await reader.read();
+            if (done || !isActive()) break;
+            if (!value) continue;
+            accumulated += decoder.decode(value, { stream: true });
+            if (!hasRenderedFirstChunk && accumulated.length > 0) {
+              hasRenderedFirstChunk = true;
+              commitSnapshot(accumulated, 'streaming');
+              continue;
+            }
+            if (typeof requestAnimationFrame === 'function') {
+              if (rafId === null) {
+                rafId = requestAnimationFrame(() => {
+                  rafId = null;
+                  commitSnapshot(accumulated, 'streaming');
+                });
+              }
+            } else {
+              commitSnapshot(accumulated, 'streaming');
+            }
+          }
+        } finally {
+          cancelPendingFrame();
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore lock release errors after cancellation.
+          }
         }
+
+        if (!isActive()) return;
+
         accumulated += decoder.decode();
         if (!accumulated.trim()) {
-          setEntries((prev) => prev.filter((item) => item.id !== assistantId));
+          updateEntries((prev) => prev.filter((item) => item.id !== assistantId));
           setError(t('The AI assistant returned an empty response. Please try again.'));
         } else {
-          setEntries((prev) =>
-            prev.map((item) => (item.id === assistantId ? { ...item, content: accumulated } : item)),
-          );
+          commitSnapshot(accumulated, 'complete');
         }
       } catch (err) {
-        if (controller.signal.aborted) {
-          setEntries((prev) =>
-            prev.filter((item) => item.id !== assistantId || item.content.trim().length > 0),
-          );
+        if (!isActive() || controller.signal.aborted) {
+          if (isActive()) {
+            updateEntries((prev) =>
+              prev
+                .map((item) =>
+                  item.id === assistantId
+                    ? item.content.trim().length > 0
+                      ? { ...item, status: 'aborted' as const }
+                      : null
+                    : item,
+                )
+                .filter((item): item is ChatEntry => item !== null),
+            );
+          }
           return;
         }
-        setEntries((prev) => prev.filter((item) => item.id !== assistantId));
+        updateEntries((prev) => prev.filter((item) => item.id !== assistantId));
         setError(err instanceof Error ? err.message : t('Could not reach the AI assistant. Try again.'));
       } finally {
-        if (abortRef.current === controller) abortRef.current = null;
-        setStreaming(false);
+        if (isActive()) {
+          abortRef.current = null;
+          inFlightRef.current = false;
+          setStreaming(false);
+        }
       }
     },
-    [entries, projectId, streaming, t],
+    [projectId, t, updateEntries],
   );
 
   return {
@@ -206,9 +352,12 @@ export function ProjectAssistantDrawer({
 
   useEffect(() => {
     if (open) {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      scrollEndRef.current?.scrollIntoView({
+        behavior: assistant.streaming ? 'auto' : 'smooth',
+        block: 'end',
+      });
     }
-  }, [assistant.entries, open]);
+  }, [assistant.entries, assistant.streaming, open]);
 
   function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -268,8 +417,9 @@ export function ProjectAssistantDrawer({
                   <button
                     key={prompt}
                     type="button"
+                    disabled={assistant.streaming}
                     onClick={() => void assistant.sendMessage(t(prompt))}
-                    className="rounded-[14px] bg-dc-surface px-3.5 py-2.5 text-start text-xs font-medium text-dc-ink shadow-[0_1px_2px_rgb(20_20_20/0.05)] transition hover:bg-dc-ivory"
+                    className="rounded-[14px] bg-dc-surface px-3.5 py-2.5 text-start text-xs font-medium text-dc-ink shadow-[0_1px_2px_rgb(20_20_20/0.05)] transition hover:bg-dc-ivory disabled:opacity-50"
                   >
                     {t(prompt)}
                   </button>

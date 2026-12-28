@@ -1,5 +1,4 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import type { Database, Json } from "@/integrations/supabase/types";
 import { financialReport } from "./finance/report";
 import { missingWorkflowStorage } from "./drawing-workflow";
@@ -43,8 +42,10 @@ import {
   MAX_DOC_DATA_EXCERPT_CHARS,
   MAX_DRAWING_TEXT_EXCERPT_CHARS,
   MAX_OUTPUT_TOKENS,
+  selectAssistantDomains,
   type ApprovedMeasurementSummary,
   type AssistantDocumentSummary,
+  type AssistantDomainSelection,
   type AssistantMessage,
   type AssistantOtherDocumentSummary,
   type DocumentMeasurementExcerpt,
@@ -53,11 +54,150 @@ import {
   type ProjectAssistantContext,
 } from "./assistant";
 
+export const AUTH_TIMEOUT_MS = 6_000;
+export const CORE_DB_TIMEOUT_MS = 10_000;
+export const OPTIONAL_DB_TIMEOUT_MS = 6_000;
+export const GEMINI_TTFT_TIMEOUT_MS = 30_000;
+
+const CORE_REST_TABLE_REGEX =
+  /\/rest\/v1\/(?:projects|expenses|purchase_orders|budget_revisions|receivables|payments|exchange_rates|documents)(?:[/?#]|$)/;
+
+function makeTimeoutError(message: string): Error {
+  const error = new Error(message);
+  error.name = "TimeoutError";
+  return error;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function isTimeoutError(error: unknown): boolean {
+  return error instanceof Error && error.name === "TimeoutError";
+}
+
+function linkAbortSignal(
+  parentSignal: AbortSignal | null | undefined,
+  controller: AbortController,
+): () => void {
+  if (!parentSignal) return () => {};
+  if (parentSignal.aborted) {
+    controller.abort(parentSignal.reason);
+    return () => {};
+  }
+  const onAbort = () => controller.abort(parentSignal.reason);
+  parentSignal.addEventListener("abort", onAbort, { once: true });
+  return () => parentSignal.removeEventListener("abort", onAbort);
+}
+
+function resolveSupabaseTimeoutMs(url: string): number {
+  if (url.includes("/auth/v1/")) return AUTH_TIMEOUT_MS;
+  if (CORE_REST_TABLE_REGEX.test(url)) return CORE_DB_TIMEOUT_MS;
+  return OPTIONAL_DB_TIMEOUT_MS;
+}
+
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  parentSignal?: AbortSignal | null,
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const unlinkParent = linkAbortSignal(parentSignal, controller);
+  const unlinkInit = linkAbortSignal(init?.signal, controller);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (timedOut) {
+      throw makeTimeoutError("Request timed out");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    unlinkParent();
+    unlinkInit();
+  }
+}
+
+async function withTimeout<T>(
+  operation: PromiseLike<T>,
+  timeoutMs: number,
+  parentSignal: AbortSignal | undefined,
+  timeoutMessage: string,
+): Promise<T> {
+  if (parentSignal?.aborted) {
+    throw parentSignal.reason instanceof Error
+      ? parentSignal.reason
+      : Object.assign(new Error("Request aborted"), { name: "AbortError" });
+  }
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onParentAbort: (() => void) | undefined;
+
+  const racePromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(makeTimeoutError(timeoutMessage));
+    }, timeoutMs);
+    if (parentSignal) {
+      onParentAbort = () => {
+        reject(
+          parentSignal.reason instanceof Error
+            ? parentSignal.reason
+            : Object.assign(new Error("Request aborted"), { name: "AbortError" }),
+        );
+      };
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  });
+
+  try {
+    return await Promise.race([Promise.resolve(operation), racePromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+async function withOptionalTimeout<T>(
+  operation: PromiseLike<{ data: T | null; error: { code?: string; message?: string; details?: string } | null }>,
+  timeoutMs: number,
+  parentSignal: AbortSignal | undefined,
+): Promise<{ data: T | null; error: { code?: string; message?: string; details?: string } | null }> {
+  try {
+    return await withTimeout(operation, timeoutMs, parentSignal, "Optional project query timed out");
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      return {
+        data: null,
+        error: { code: "TIMEOUT", message: "Optional project query timed out." },
+      };
+    }
+    if (isAbortError(error) && parentSignal?.aborted) {
+      throw error;
+    }
+    return {
+      data: null,
+      error: {
+        code: "NETWORK_ERROR",
+        message: error instanceof Error ? error.message : "Optional project query failed.",
+      },
+    };
+  }
+}
+
 function isNewSupabaseApiKey(value: string): boolean {
   return value.startsWith("sb_publishable_") || value.startsWith("sb_secret_");
 }
 
-function createSupabaseFetch(supabaseKey: string): typeof fetch {
+function createSupabaseFetch(supabaseKey: string, requestSignal?: AbortSignal): typeof fetch {
   return (input, init) => {
     const headers = new Headers(
       typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined,
@@ -69,7 +209,9 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
       headers.delete("Authorization");
     }
     headers.set("apikey", supabaseKey);
-    return fetch(input, { ...init, headers });
+    const url =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    return fetchWithTimeout(input, { ...init, headers }, resolveSupabaseTimeoutMs(url), requestSignal);
   };
 }
 
@@ -90,7 +232,7 @@ export async function authenticateAssistantRequest(request: Request): Promise<{
 
   const supabase = createClient<Database>(supabaseUrl, supabaseKey, {
     global: {
-      fetch: createSupabaseFetch(supabaseKey),
+      fetch: createSupabaseFetch(supabaseKey, request.signal),
       headers: { Authorization: `Bearer ${token}` },
     },
     auth: {
@@ -100,8 +242,26 @@ export async function authenticateAssistantRequest(request: Request): Promise<{
     },
   });
 
-  const { data, error } = await supabase.auth.getClaims(token);
+  let claimsResult: Awaited<ReturnType<typeof supabase.auth.getClaims>>;
+  try {
+    claimsResult = await withTimeout(
+      supabase.auth.getClaims(token),
+      AUTH_TIMEOUT_MS,
+      request.signal,
+      "Authentication timed out.",
+    );
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new AssistantHttpError(504, "Authentication timed out. Please try again.");
+    }
+    throw error;
+  }
+
+  const { data, error } = claimsResult;
   if (error || !data?.claims?.sub) {
+    if (isTimeoutError(error)) {
+      throw new AssistantHttpError(504, "Authentication timed out. Please try again.");
+    }
     throw new AssistantHttpError(401, "Your session is invalid or expired. Sign in again.");
   }
 
@@ -363,18 +523,74 @@ function moduleReason(
   return `${label} data could not be read due to a permission or network error.`;
 }
 
+function emptyResult<T = never>() {
+  return Promise.resolve({ data: [] as T[], error: null as { code?: string; message?: string; details?: string } | null });
+}
+
 export async function loadProjectAssistantContext(
   supabase: SupabaseClient<Database>,
   projectId: string,
+  options?: {
+    messages?: AssistantMessage[];
+    domains?: AssistantDomainSelection;
+    signal?: AbortSignal | undefined;
+  },
 ): Promise<ProjectAssistantContext> {
-  const { data: project, error: projectError } = await supabase
-    .from("projects")
-    .select(
-      "id, org_id, code, name, client_id, location, status, start_date, expected_completion_date, currency, original_budget, contract_value, notes",
-    )
-    .eq("id", projectId)
-    .maybeSingle();
+  const signal = options?.signal;
+  const selection = options?.domains ?? selectAssistantDomains(options?.messages);
+  const want = new Set(selection.domains);
+  const wantFinancials = want.has("financials");
+  const wantDrawings = want.has("drawings");
+  const wantDocs = want.has("documents");
+  const wantTakeoff = want.has("takeoff");
+  const wantBoq = want.has("boq");
+  const wantProcurement = want.has("procurement");
+  const wantSchedule = want.has("schedule");
+  const wantLabor = want.has("labor");
+  const wantDocExtraction = selection.includeDocumentExtraction;
+  const wantReviews = wantDrawings || wantTakeoff;
+  const wantCategories = wantFinancials;
+  const wantSuppliers = wantFinancials || wantProcurement;
 
+  let projectRes: {
+    data: {
+      id: string;
+      org_id: string;
+      code: string;
+      name: string;
+      client_id: string | null;
+      location: string | null;
+      status: string;
+      start_date: string | null;
+      expected_completion_date: string | null;
+      currency: string;
+      original_budget: number | null;
+      contract_value: number | null;
+      notes: string | null;
+    } | null;
+    error: { code?: string; message?: string; details?: string } | null;
+  };
+  try {
+    projectRes = await withTimeout(
+      supabase
+        .from("projects")
+        .select(
+          "id, org_id, code, name, client_id, location, status, start_date, expected_completion_date, currency, original_budget, contract_value, notes",
+        )
+        .eq("id", projectId)
+        .maybeSingle(),
+      CORE_DB_TIMEOUT_MS,
+      signal,
+      "Loading project data timed out.",
+    );
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new AssistantHttpError(504, "Loading project data timed out. Please try again.");
+    }
+    throw error;
+  }
+
+  const { data: project, error: projectError } = projectRes;
   if (projectError) {
     console.error("Assistant project lookup failed", projectError.code, projectError.message);
     throw new AssistantHttpError(502, "Could not load project context.");
@@ -385,6 +601,300 @@ export async function loadProjectAssistantContext(
 
   const legacy = legacyClient(supabase);
   const allDocsLimit = MAX_CONTEXT_DOCUMENTS + MAX_CONTEXT_OTHER_DOCUMENTS + 1;
+  const docsSelect = wantDocExtraction
+    ? "id, file_name, kind, mime_type, size_bytes, status, created_at, extraction_model, extracted_data, extraction_issues"
+    : "id, file_name, kind, mime_type, size_bytes, status, created_at, extraction_model, extraction_issues";
+
+  const runWave1 = () =>
+    Promise.all([
+      wantFinancials
+        ? withTimeout(
+            supabase
+              .from("expenses")
+              .select("id, project_id, category_id, supplier_id, purchase_order_id, invoice_number, description, currency, total_amount, transaction_date, status, approval_status, needs_review, review_reasons")
+              .eq("project_id", project.id)
+              .order("transaction_date", { ascending: false }),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading project expenses timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["expenses"]["Row"]>(),
+      wantFinancials || wantProcurement
+        ? withTimeout(
+            supabase
+              .from("purchase_orders")
+              .select("id, project_id, supplier_id, po_number, order_date, expected_delivery_date, currency, total_amount, status, notes")
+              .eq("project_id", project.id)
+              .order("order_date", { ascending: false }),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading purchase orders timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["purchase_orders"]["Row"]>(),
+      wantFinancials
+        ? withTimeout(
+            supabase
+              .from("budget_revisions")
+              .select("project_id, amount_delta, reason, status, decided_at, created_at")
+              .eq("project_id", project.id)
+              .order("created_at", { ascending: false }),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading budget revisions timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["budget_revisions"]["Row"]>(),
+      wantFinancials
+        ? withTimeout(
+            supabase
+              .from("receivables")
+              .select("id, project_id, reference, issue_date, due_date, currency, total_amount, status, source_boq_id, notes")
+              .eq("project_id", project.id)
+              .order("issue_date", { ascending: false }),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading project invoices timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["receivables"]["Row"]>(),
+      wantFinancials
+        ? withTimeout(
+            supabase
+              .from("payments")
+              .select("expense_id, receivable_id, project_id, payment_date, currency, amount, direction, method, reference")
+              .eq("project_id", project.id)
+              .order("payment_date", { ascending: false }),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading project payments timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["payments"]["Row"]>(),
+      wantFinancials
+        ? withTimeout(
+            supabase.from("exchange_rates").select("*").eq("org_id", project.org_id),
+            CORE_DB_TIMEOUT_MS,
+            signal,
+            "Loading exchange rates timed out.",
+          )
+        : emptyResult<Database["public"]["Tables"]["exchange_rates"]["Row"]>(),
+      withTimeout(
+        supabase
+          .from("documents")
+          .select(docsSelect)
+          .eq("org_id", project.org_id)
+          .eq("project_id", project.id)
+          .order("created_at", { ascending: false })
+          .limit(allDocsLimit),
+        CORE_DB_TIMEOUT_MS,
+        signal,
+        "Loading project documents timed out.",
+      ),
+      wantSchedule
+        ? withOptionalTimeout(
+            supabase
+              .from("milestones")
+              .select("title, due_date, completed_at, verified, notes")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("due_date", { ascending: true })
+              .limit(MAX_CONTEXT_LIST_ITEMS),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{ title: string; due_date: string | null; completed_at: string | null; verified: boolean; notes: string | null }>(),
+      wantFinancials
+        ? withOptionalTimeout(
+            supabase
+              .from("project_budget_lines")
+              .select("category_id, planned_amount, notes")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .limit(MAX_CONTEXT_LIST_ITEMS),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{ category_id: string; planned_amount: number; notes: string | null }>(),
+      wantCategories
+        ? withOptionalTimeout(
+            supabase.from("expense_categories").select("id, name").eq("org_id", project.org_id),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{ id: string; name: string }>(),
+      wantSuppliers
+        ? withOptionalTimeout(
+            supabase
+              .from("suppliers")
+              .select("id, name, contact_name, supplies")
+              .eq("org_id", project.org_id)
+              .limit(MAX_CONTEXT_LIST_ITEMS),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{ id: string; name: string; contact_name: string | null; supplies: string[] | null }>(),
+      wantLabor
+        ? withOptionalTimeout(
+            supabase.from("workers").select("id, name, trade").eq("org_id", project.org_id),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{ id: string; name: string; trade: string | null }>(),
+      wantLabor
+        ? withOptionalTimeout(
+            supabase
+              .from("labor_entries")
+              .select("work_date, worker_id, quantity, unit, rate, currency, amount, status, notes")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("work_date", { ascending: false })
+              .limit(MAX_CONTEXT_LIST_ITEMS + 1),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            work_date: string;
+            worker_id: string;
+            quantity: number;
+            unit: string;
+            rate: number;
+            currency: string;
+            amount: number;
+            status: string;
+            notes: string | null;
+          }>(),
+      project.client_id && (selection.broad || wantFinancials || wantDocs)
+        ? withOptionalTimeout(
+            supabase
+              .from("clients")
+              .select("name, email, phone, address")
+              .eq("org_id", project.org_id)
+              .eq("id", project.client_id)
+              .maybeSingle(),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : Promise.resolve<{
+            data: { name: string; email: string | null; phone: string | null; address: string | null } | null;
+            error: { code?: string; message?: string; details?: string } | null;
+          }>({ data: null, error: null }),
+      wantTakeoff
+        ? withOptionalTimeout(
+            legacy
+              .from("takeoff_items")
+              .select("id, name, category, unit, basis, method, factor, manual_quantity, notes")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("created_at", { ascending: true })
+              .limit(MAX_CONTEXT_TAKEOFF_ITEMS + 1),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            id: string;
+            name: string;
+            category: string | null;
+            unit: string;
+            basis: string;
+            method: string | null;
+            factor: number | null;
+            manual_quantity: number | null;
+            notes: string | null;
+          }>(),
+      wantBoq
+        ? withOptionalTimeout(
+            legacy
+              .from("boqs")
+              .select("id, title, reference, revision, status, issued_at")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("created_at", { ascending: false })
+              .limit(MAX_CONTEXT_BOQS + 1),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            id: string;
+            title: string;
+            reference: string | null;
+            revision: number;
+            status: string;
+            issued_at: string | null;
+          }>(),
+      wantProcurement
+        ? withOptionalTimeout(
+            legacy
+              .from("procurement_items")
+              .select("id, material_name, description, required_quantity, unit, boq_reference, phase, required_date, priority, status, notes")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("sort_order", { ascending: true })
+              .limit(MAX_CONTEXT_PROCUREMENT_ITEMS + 1),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            id: string;
+            material_name: string;
+            description: string | null;
+            required_quantity: number;
+            unit: string;
+            boq_reference: string | null;
+            phase: string | null;
+            required_date: string | null;
+            priority: string;
+            status: string;
+            notes: string | null;
+          }>(),
+      wantProcurement
+        ? withOptionalTimeout(
+            legacy
+              .from("purchase_estimates")
+              .select("id, document_number, revision, status, document_date, planned_delivery_date, supplier_name, currency, grand_total")
+              .eq("org_id", project.org_id)
+              .eq("project_id", project.id)
+              .order("document_date", { ascending: false })
+              .limit(MAX_CONTEXT_ESTIMATES),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            id: string;
+            document_number: string;
+            revision: number;
+            status: string;
+            document_date: string;
+            planned_delivery_date: string | null;
+            supplier_name: string | null;
+            currency: string;
+            grand_total: number;
+          }>(),
+      wantProcurement
+        ? withOptionalTimeout(
+            legacy
+              .from("procurement_price_catalog")
+              .select("material, unit, estimated_price, currency, price_date, source_ref")
+              .eq("org_id", project.org_id)
+              .order("price_date", { ascending: false })
+              .limit(MAX_CONTEXT_LIST_ITEMS),
+            OPTIONAL_DB_TIMEOUT_MS,
+            signal,
+          )
+        : emptyResult<{
+            material: string;
+            unit: string;
+            estimated_price: number;
+            currency: string;
+            price_date: string;
+            source_ref: string | null;
+          }>(),
+    ]);
+  let wave1Results: Awaited<ReturnType<typeof runWave1>>;
+  try {
+    wave1Results = await runWave1();
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new AssistantHttpError(504, "Loading project data timed out. Please try again.");
+    }
+    throw error;
+  }
 
   const [
     expensesRes,
@@ -403,122 +913,10 @@ export async function loadProjectAssistantContext(
     clientRes,
     takeoffRes,
     boqsRes,
-    reviewsRes,
     procurementRes,
     estimatesRes,
     priceCatalogRes,
-    invoiceLinesProbeRes,
-  ] = await Promise.all([
-    supabase
-      .from("expenses")
-      .select("id, project_id, category_id, supplier_id, purchase_order_id, invoice_number, description, currency, total_amount, transaction_date, status, approval_status, needs_review, review_reasons")
-      .eq("project_id", project.id)
-      .order("transaction_date", { ascending: false }),
-    supabase
-      .from("purchase_orders")
-      .select("id, project_id, supplier_id, po_number, order_date, expected_delivery_date, currency, total_amount, status, notes")
-      .eq("project_id", project.id)
-      .order("order_date", { ascending: false }),
-    supabase
-      .from("budget_revisions")
-      .select("project_id, amount_delta, reason, status, decided_at, created_at")
-      .eq("project_id", project.id)
-      .order("created_at", { ascending: false }),
-    supabase
-      .from("receivables")
-      .select("id, project_id, reference, issue_date, due_date, currency, total_amount, status, source_boq_id, notes")
-      .eq("project_id", project.id)
-      .order("issue_date", { ascending: false }),
-    supabase
-      .from("payments")
-      .select("expense_id, receivable_id, project_id, payment_date, currency, amount, direction, method, reference")
-      .eq("project_id", project.id)
-      .order("payment_date", { ascending: false }),
-    supabase.from("exchange_rates").select("*").eq("org_id", project.org_id),
-    supabase
-      .from("documents")
-      .select("id, file_name, kind, mime_type, size_bytes, status, created_at, extraction_model, extracted_data, extraction_issues")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("created_at", { ascending: false })
-      .limit(allDocsLimit),
-    supabase
-      .from("milestones")
-      .select("title, due_date, completed_at, verified, notes")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("due_date", { ascending: true })
-      .limit(MAX_CONTEXT_LIST_ITEMS),
-    supabase
-      .from("project_budget_lines")
-      .select("category_id, planned_amount, notes")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .limit(MAX_CONTEXT_LIST_ITEMS),
-    supabase.from("expense_categories").select("id, name").eq("org_id", project.org_id),
-    supabase
-      .from("suppliers")
-      .select("id, name, contact_name, supplies")
-      .eq("org_id", project.org_id)
-      .limit(MAX_CONTEXT_LIST_ITEMS),
-    supabase.from("workers").select("id, name, trade").eq("org_id", project.org_id),
-    supabase
-      .from("labor_entries")
-      .select("work_date, worker_id, quantity, unit, rate, currency, amount, status, notes")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("work_date", { ascending: false })
-      .limit(MAX_CONTEXT_LIST_ITEMS + 1),
-    project.client_id
-      ? supabase
-          .from("clients")
-          .select("name, email, phone, address")
-          .eq("org_id", project.org_id)
-          .eq("id", project.client_id)
-          .maybeSingle()
-      : Promise.resolve({ data: null, error: null }),
-    legacy
-      .from("takeoff_items")
-      .select("id, name, category, unit, basis, method, factor, manual_quantity, notes")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("created_at", { ascending: true })
-      .limit(MAX_CONTEXT_TAKEOFF_ITEMS + 1),
-    legacy
-      .from("boqs")
-      .select("id, title, reference, revision, status, issued_at")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("created_at", { ascending: false })
-      .limit(MAX_CONTEXT_BOQS + 1),
-    legacy
-      .from("measurement_review_events")
-      .select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at, note")
-      .eq("org_id", project.org_id)
-      .order("created_at", { ascending: true })
-      .limit(200),
-    legacy
-      .from("procurement_items")
-      .select("id, material_name, description, required_quantity, unit, boq_reference, phase, required_date, priority, status, notes")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("sort_order", { ascending: true })
-      .limit(MAX_CONTEXT_PROCUREMENT_ITEMS + 1),
-    legacy
-      .from("purchase_estimates")
-      .select("id, document_number, revision, status, document_date, planned_delivery_date, supplier_name, currency, grand_total")
-      .eq("org_id", project.org_id)
-      .eq("project_id", project.id)
-      .order("document_date", { ascending: false })
-      .limit(MAX_CONTEXT_ESTIMATES),
-    legacy
-      .from("procurement_price_catalog")
-      .select("material, unit, estimated_price, currency, price_date, source_ref")
-      .eq("org_id", project.org_id)
-      .order("price_date", { ascending: false })
-      .limit(MAX_CONTEXT_LIST_ITEMS),
-    supabase.from("receivable_lines").select("id").limit(1),
-  ]);
+  ] = wave1Results;
 
   const firstError = [expensesRes, poRes, brRes, receivablesRes, paymentsRes, fxRes, docsRes].find(
     (result) => result.error,
@@ -534,14 +932,14 @@ export async function loadProjectAssistantContext(
   const receivables = receivablesRes.data ?? [];
   const payments = paymentsRes.data ?? [];
   const exchangeRates = fxRes.data ?? [];
-  const allDocs = (docsRes.data ?? []) as RawDocRow[];
+  const allDocs = (docsRes.data ?? []) as unknown as RawDocRow[];
 
   const drawingRowsAll = allDocs.filter((d) => !d.kind || d.kind === "drawing");
   const otherDocRowsAll = allDocs.filter((d) => d.kind && d.kind !== "drawing");
   const shownDrawingRows = drawingRowsAll.slice(0, MAX_CONTEXT_DOCUMENTS);
   const shownOtherDocRows = otherDocRowsAll.slice(0, MAX_CONTEXT_OTHER_DOCUMENTS);
+  const drawingIds = shownDrawingRows.map((d) => d.id).filter((id): id is string => Boolean(id));
 
-  const invoiceLinesAvailable = !invoiceLinesProbeRes.error;
   const recentExpenseIds = expenses.slice(0, MAX_CONTEXT_LIST_ITEMS).map((e) => e.id);
   const receivableIds = receivables.slice(0, MAX_CONTEXT_LIST_ITEMS).map((r) => r.id);
   const takeoffRowsAll = takeoffRes.error ? [] : (takeoffRes.data ?? []);
@@ -552,8 +950,9 @@ export async function loadProjectAssistantContext(
   const procRows = procRowsAll.slice(0, MAX_CONTEXT_PROCUREMENT_ITEMS);
   const estimateRows = estimatesRes.error ? [] : (estimatesRes.data ?? []);
 
-  // Second parallel wave: child lines scoped strictly to the loaded parent IDs (zero duplicate queries).
+  // Second parallel wave: child lines + project-scoped review events (no duplicate probes).
   const [
+    reviewsRes,
     expenseLinesRes,
     invoiceLinesRes,
     takeoffSourcesRes,
@@ -561,56 +960,109 @@ export async function loadProjectAssistantContext(
     deliveriesRes,
     estimateLinesRes,
   ] = await Promise.all([
+    wantReviews && drawingIds.length > 0
+      ? withOptionalTimeout(
+          legacy
+            .from("measurement_review_events")
+            .select("document_id, candidate_id, source_checksum, action, corrected_value, corrected_unit, actor_id, created_at, note")
+            .eq("org_id", project.org_id)
+            .in("document_id", drawingIds)
+            .order("created_at", { ascending: true })
+            .limit(200),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
+      : emptyResult<ReviewEvent>(),
     recentExpenseIds.length > 0
-      ? supabase
-          .from("expense_lines")
-          .select("expense_id, item_name, quantity, unit, unit_price, line_total, delivery_included")
-          .eq("org_id", project.org_id)
-          .in("expense_id", recentExpenseIds)
-          .limit(MAX_CONTEXT_LINE_ITEMS + 1)
-      : Promise.resolve({ data: [], error: null }),
-    invoiceLinesAvailable && receivableIds.length > 0
-      ? supabase
-          .from("receivable_lines")
-          .select("receivable_id, description, unit, quantity, material_unit_rate, labor_unit_rate, line_total")
-          .eq("org_id", project.org_id)
-          .in("receivable_id", receivableIds)
-          .order("sort_order", { ascending: true })
-          .limit(MAX_CONTEXT_LINE_ITEMS + 1)
-      : Promise.resolve({ data: [], error: null }),
+      ? withOptionalTimeout(
+          supabase
+            .from("expense_lines")
+            .select("expense_id, item_name, quantity, unit, unit_price, line_total, delivery_included")
+            .eq("org_id", project.org_id)
+            .in("expense_id", recentExpenseIds)
+            .limit(MAX_CONTEXT_LINE_ITEMS + 1),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
+      : emptyResult<{
+          expense_id: string;
+          item_name: string;
+          quantity: number;
+          unit: string;
+          unit_price: number;
+          line_total: number;
+          delivery_included: boolean | null;
+        }>(),
+    receivableIds.length > 0
+      ? withOptionalTimeout(
+          supabase
+            .from("receivable_lines")
+            .select("receivable_id, description, unit, quantity, material_unit_rate, labor_unit_rate, line_total")
+            .eq("org_id", project.org_id)
+            .in("receivable_id", receivableIds)
+            .order("sort_order", { ascending: true })
+            .limit(MAX_CONTEXT_LINE_ITEMS + 1),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
+      : emptyResult<{
+          receivable_id: string;
+          description: string;
+          unit: string | null;
+          quantity: number;
+          material_unit_rate: number;
+          labor_unit_rate: number;
+          line_total: number;
+        }>(),
     !takeoffRes.error && takeoffRows.length > 0
-      ? legacy
-          .from("takeoff_item_sources")
-          .select("item_id, document_id, candidate_id, source_checksum, occurrence")
-          .eq("org_id", project.org_id)
-          .in("item_id", takeoffRows.map((row) => row.id))
-          .limit(120)
+      ? withOptionalTimeout(
+          legacy
+            .from("takeoff_item_sources")
+            .select("item_id, document_id, candidate_id, source_checksum, occurrence")
+            .eq("org_id", project.org_id)
+            .in("item_id", takeoffRows.map((row) => row.id))
+            .limit(120),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
       : Promise.resolve({ data: [], error: null }),
     !boqsRes.error && boqRows.length > 0
-      ? legacy
-          .from("boq_items")
-          .select("boq_id, item_number, section, category, description, unit, quantity, calculated_quantity, basis, material_unit_rate, labor_unit_rate, notes")
-          .eq("org_id", project.org_id)
-          .in("boq_id", boqRows.map((row) => row.id))
-          .order("sort_order", { ascending: true })
-          .limit(MAX_CONTEXT_BOQ_ITEMS + 1)
+      ? withOptionalTimeout(
+          legacy
+            .from("boq_items")
+            .select("boq_id, item_number, section, category, description, unit, quantity, calculated_quantity, basis, material_unit_rate, labor_unit_rate, notes")
+            .eq("org_id", project.org_id)
+            .in("boq_id", boqRows.map((row) => row.id))
+            .order("sort_order", { ascending: true })
+            .limit(MAX_CONTEXT_BOQ_ITEMS + 1),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
       : Promise.resolve({ data: [], error: null }),
     !procurementRes.error && procRows.length > 0
-      ? legacy
-          .from("procurement_deliveries")
-          .select("procurement_item_id, delivery_quantity, status")
-          .eq("org_id", project.org_id)
-          .in("procurement_item_id", procRows.map((row) => row.id))
-          .limit(100)
+      ? withOptionalTimeout(
+          legacy
+            .from("procurement_deliveries")
+            .select("procurement_item_id, delivery_quantity, status")
+            .eq("org_id", project.org_id)
+            .in("procurement_item_id", procRows.map((row) => row.id))
+            .limit(100),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
       : Promise.resolve({ data: [], error: null }),
     !estimatesRes.error && estimateRows.length > 0
-      ? legacy
-          .from("purchase_estimate_lines")
-          .select("estimate_id, material_name, quantity, unit, estimated_unit_price, line_total")
-          .eq("org_id", project.org_id)
-          .in("estimate_id", estimateRows.map((row) => row.id))
-          .order("sort_order", { ascending: true })
-          .limit(MAX_CONTEXT_LINE_ITEMS)
+      ? withOptionalTimeout(
+          legacy
+            .from("purchase_estimate_lines")
+            .select("estimate_id, material_name, quantity, unit, estimated_unit_price, line_total")
+            .eq("org_id", project.org_id)
+            .in("estimate_id", estimateRows.map((row) => row.id))
+            .order("sort_order", { ascending: true })
+            .limit(MAX_CONTEXT_LINE_ITEMS),
+          OPTIONAL_DB_TIMEOUT_MS,
+          signal,
+        )
       : Promise.resolve({ data: [], error: null }),
   ]);
 
@@ -635,13 +1087,17 @@ export async function loadProjectAssistantContext(
   if (!boqsRes.error && boqRows.length > 0) {
     if (boqItemsRes.error && missingBoqCostColumns(boqItemsRes.error)) {
       boqCostRatesAvailable = false;
-      const fallback = await legacy
-        .from("boq_items")
-        .select("boq_id, item_number, section, category, description, unit, quantity, calculated_quantity, basis, notes")
-        .eq("org_id", project.org_id)
-        .in("boq_id", boqRows.map((row) => row.id))
-        .order("sort_order", { ascending: true })
-        .limit(MAX_CONTEXT_BOQ_ITEMS + 1);
+      const fallback = await withOptionalTimeout(
+        legacy
+          .from("boq_items")
+          .select("boq_id, item_number, section, category, description, unit, quantity, calculated_quantity, basis, notes")
+          .eq("org_id", project.org_id)
+          .in("boq_id", boqRows.map((row) => row.id))
+          .order("sort_order", { ascending: true })
+          .limit(MAX_CONTEXT_BOQ_ITEMS + 1),
+        OPTIONAL_DB_TIMEOUT_MS,
+        signal,
+      );
       if (!fallback.error) {
         const list = fallback.data ?? [];
         boqItemsTruncated = list.length > MAX_CONTEXT_BOQ_ITEMS;
@@ -725,31 +1181,47 @@ export async function loadProjectAssistantContext(
     estimateLinesById.set(line.estimate_id, existing);
   }
 
-  const fullReport = financialReport({
-    projects: [project],
-    expenses,
-    receivables,
-    payments,
-    purchase_orders: purchaseOrders,
-    budget_revisions: budgetRevisions,
-    exchange_rates: exchangeRates,
-  });
-  const projectReport = fullReport.projects[0];
+  const invoiceLinesAvailable = !invoiceLinesRes.error;
+  const fullReport = wantFinancials
+    ? financialReport({
+        projects: [project],
+        expenses,
+        receivables,
+        payments,
+        purchase_orders: purchaseOrders,
+        budget_revisions: budgetRevisions,
+        exchange_rates: exchangeRates,
+      })
+    : null;
+  const projectReport = fullReport?.projects[0] ?? null;
 
   const availability: ModuleAvailability = {
-    takeoff: !takeoffRes.error,
-    boq: !boqsRes.error,
-    measurementReviews: reviewsAvailable,
-    procurementWorkflows: !procurementRes.error,
-    invoiceDraftLines: invoiceLinesAvailable,
+    takeoff: wantTakeoff ? !takeoffRes.error : false,
+    boq: wantBoq ? !boqsRes.error : false,
+    measurementReviews: wantReviews ? reviewsAvailable : false,
+    procurementWorkflows: wantProcurement ? !procurementRes.error : false,
+    invoiceDraftLines: wantFinancials ? invoiceLinesAvailable : false,
   };
 
+  const notLoadedReason = (label: string) =>
+    `${label} was not loaded for this narrow question; ask a broader project question to include it.`;
+
   const reasons: Record<keyof ModuleAvailability, string | null> = {
-    takeoff: moduleReason("Takeoff", takeoffRes.error, missingWorkflowStorage),
-    boq: moduleReason("BOQ", boqsRes.error, missingWorkflowStorage),
-    measurementReviews: moduleReason("Measurement review", reviewsRes.error, missingWorkflowStorage),
-    procurementWorkflows: moduleReason("Procurement workflow", procurementRes.error, missingWorkflowStorage),
-    invoiceDraftLines: moduleReason("Invoice draft lines", invoiceLinesProbeRes.error, missingInvoiceDraftSchema),
+    takeoff: wantTakeoff
+      ? moduleReason("Takeoff", takeoffRes.error, missingWorkflowStorage)
+      : notLoadedReason("Takeoff"),
+    boq: wantBoq
+      ? moduleReason("BOQ", boqsRes.error, missingWorkflowStorage)
+      : notLoadedReason("BOQ"),
+    measurementReviews: wantReviews
+      ? moduleReason("Measurement review", reviewsRes.error, missingWorkflowStorage)
+      : notLoadedReason("Measurement review"),
+    procurementWorkflows: wantProcurement
+      ? moduleReason("Procurement workflow", procurementRes.error, missingWorkflowStorage)
+      : notLoadedReason("Procurement workflow"),
+    invoiceDraftLines: wantFinancials
+      ? moduleReason("Invoice draft lines", invoiceLinesRes.error, missingInvoiceDraftSchema)
+      : notLoadedReason("Invoice draft lines"),
   };
 
   const laborRowsAll = laborRes.error ? [] : (laborRes.data ?? []);
@@ -757,6 +1229,7 @@ export async function loadProjectAssistantContext(
   const invoiceLinesAll = invoiceLinesRes.error ? [] : (invoiceLinesRes.data ?? []);
 
   const context: ProjectAssistantContext = {
+    loadedDomains: selection.domains,
     project: {
       id: project.id,
       code: project.code,
@@ -799,13 +1272,13 @@ export async function loadProjectAssistantContext(
       availableAfterCommitments: projectReport?.availableAfterCommitments ?? null,
       budgetConsumptionPct: projectReport?.budgetConsumption ?? null,
       projectedMargin: projectReport?.projectedMargin ?? null,
-      invoicedRevenueByCurrency: fullReport.invoicedRevenue,
-      receivablesByCurrency: fullReport.receivables,
-      payablesByCurrency: fullReport.payables,
-      cashInByCurrency: fullReport.cashIn,
-      cashOutByCurrency: fullReport.cashOut,
-      netCashByCurrency: fullReport.netCash,
-      expensesNeedingReviewCount: fullReport.reviewCount,
+      invoicedRevenueByCurrency: fullReport?.invoicedRevenue ?? {},
+      receivablesByCurrency: fullReport?.receivables ?? {},
+      payablesByCurrency: fullReport?.payables ?? {},
+      cashInByCurrency: fullReport?.cashIn ?? {},
+      cashOutByCurrency: fullReport?.cashOut ?? {},
+      netCashByCurrency: fullReport?.netCash ?? {},
+      expensesNeedingReviewCount: fullReport?.reviewCount ?? 0,
       issues: projectReport?.issues ?? [],
       recordCounts: {
         expenses: expenses.length,
@@ -1084,9 +1557,24 @@ export async function loadProjectAssistantContext(
   };
 }
 
-let cachedGeminiClient: { apiKey: string; client: GoogleGenAI } | undefined;
+const GEMINI_STREAM_URL = `https://generativelanguage.googleapis.com/v1beta/models/${ASSISTANT_MODEL}:streamGenerateContent?alt=sse`;
+const MAX_PROVIDER_ERROR_BYTES = 16_384;
 
-function getGeminiClient(): GoogleGenAI {
+class GeminiResponseError extends Error {
+  status: number;
+  headers: Headers;
+  body: string;
+
+  constructor(status: number, headers: Headers, body: string) {
+    super(`Gemini API error (${status})`);
+    this.name = "ApiError";
+    this.status = status;
+    this.headers = headers;
+    this.body = body;
+  }
+}
+
+function getGeminiApiKey(): string {
   const apiKey = process.env["GEMINI_API_KEY"]?.trim();
   if (!apiKey) {
     console.error("Project assistant provider failed", {
@@ -1098,16 +1586,7 @@ function getGeminiClient(): GoogleGenAI {
     });
     throw new AssistantHttpError(503, AI_UNAVAILABLE_MESSAGE);
   }
-  if (!cachedGeminiClient || cachedGeminiClient.apiKey !== apiKey) {
-    cachedGeminiClient = {
-      apiKey,
-      client: new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
-      }),
-    };
-  }
-  return cachedGeminiClient.client;
+  return apiKey;
 }
 
 function logProviderFailure(stage: "request" | "stream", error: unknown) {
@@ -1121,61 +1600,200 @@ function logProviderFailure(stage: "request" | "stream", error: unknown) {
   });
 }
 
-function extractChunkText(chunk: {
-  text?: string | undefined;
-  candidates?: Array<{
-    content?: { parts?: Array<{ text?: string | undefined; thought?: boolean | undefined }> | undefined } | undefined;
-  }> | undefined;
-}): string {
-  const parts = chunk.candidates?.[0]?.content?.parts;
-  if (Array.isArray(parts)) {
-    return parts
-      .filter((part) => part.thought !== true && typeof part.text === "string")
-      .map((part) => part.text ?? "")
-      .join("");
+function asSseObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+type SseStreamStats = {
+  emittedAnyText: boolean;
+  sawThoughtPart: boolean;
+  finishReason: string | undefined;
+};
+
+function extractSseText(payload: unknown): string {
+  const obj = asSseObject(payload);
+  if (!obj || !Array.isArray(obj["candidates"])) return "";
+  const candidate = asSseObject(obj["candidates"][0]);
+  const content = candidate ? asSseObject(candidate["content"]) : null;
+  if (!content || !Array.isArray(content["parts"])) return "";
+
+  let text = "";
+  for (const rawPart of content["parts"]) {
+    const part = asSseObject(rawPart);
+    if (part && part["thought"] !== true && typeof part["text"] === "string") {
+      text += part["text"];
+    }
   }
-  return typeof chunk.text === "string" ? chunk.text : "";
+  return text;
+}
+
+function processSseLine(
+  rawLine: string,
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  encoder: TextEncoder,
+  stats: SseStreamStats,
+): void {
+  const line = rawLine.trim();
+  if (!line || line[0] === ":" || !line.startsWith("data:")) return;
+
+  const data = line.slice("data:".length).trim();
+  if (!data || data === "[DONE]") return;
+
+  const parsed: unknown = JSON.parse(data);
+  const obj = asSseObject(parsed);
+  const errObj = obj ? asSseObject(obj["error"]) : null;
+  if (errObj) {
+    const rawCode = errObj["code"];
+    const status =
+      typeof rawCode === "number" && Number.isInteger(rawCode) && rawCode >= 100 && rawCode <= 599
+        ? rawCode
+        : 502;
+    throw new GeminiResponseError(status, new Headers(), data.slice(0, MAX_PROVIDER_ERROR_BYTES));
+  }
+
+  if (obj && Array.isArray(obj["candidates"])) {
+    const candidate = asSseObject(obj["candidates"][0]);
+    if (candidate && typeof candidate["finishReason"] === "string") {
+      stats.finishReason = candidate["finishReason"];
+    }
+    const content = candidate ? asSseObject(candidate["content"]) : null;
+    if (content && Array.isArray(content["parts"])) {
+      for (const rawPart of content["parts"]) {
+        const part = asSseObject(rawPart);
+        if (part && part["thought"] === true) {
+          stats.sawThoughtPart = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const chunkText = extractSseText(parsed);
+  if (chunkText) {
+    stats.emittedAnyText = true;
+    controller.enqueue(encoder.encode(chunkText));
+  }
 }
 
 export async function createAssistantStreamResponse(params: {
   context: ProjectAssistantContext;
   messages: AssistantMessage[];
   signal: AbortSignal;
+  timings?: { authMs?: number; dbMs?: number };
 }): Promise<Response> {
-  const ai = getGeminiClient();
+  const apiKey = getGeminiApiKey();
   const systemInstruction = buildAssistantSystemPrompt(params.context);
   const contents = buildGeminiContents(params.messages);
   if (contents.length === 0) {
     throw new AssistantHttpError(400, "Enter a message.");
   }
 
-  let responseStream: Awaited<ReturnType<typeof ai.models.generateContentStream>>;
+  const geminiStart = performance.now();
+  let upstream: Response;
   try {
-    responseStream = await ai.models.generateContentStream({
-      model: ASSISTANT_MODEL,
-      contents,
-      config: {
-        systemInstruction,
-        maxOutputTokens: MAX_OUTPUT_TOKENS,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        abortSignal: params.signal,
+    // TTFB timeout applies only to establishing the upstream response;
+    // fetchWithTimeout clears the timer in finally once headers arrive so
+    // valid ongoing streams are never interrupted.
+    upstream = await fetchWithTimeout(
+      GEMINI_STREAM_URL,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemInstruction }],
+          },
+          contents,
+          generationConfig: {
+            maxOutputTokens: MAX_OUTPUT_TOKENS,
+            thinkingConfig: { thinkingLevel: "LOW" },
+          },
+        }),
       },
-    });
+      GEMINI_TTFT_TIMEOUT_MS,
+      params.signal,
+    );
   } catch (error) {
     logProviderFailure("request", error);
     throw error;
   }
+  const geminiHeadersMs = Math.round(performance.now() - geminiStart);
 
+  if (!upstream.ok) {
+    let errorBody = "";
+    try {
+      errorBody = (await upstream.text()).slice(0, MAX_PROVIDER_ERROR_BYTES);
+    } catch {
+      errorBody = "";
+    }
+    const providerError = new GeminiResponseError(upstream.status, upstream.headers, errorBody);
+    logProviderFailure("request", providerError);
+    throw providerError;
+  }
+
+  if (!upstream.body) {
+    throw new AssistantHttpError(
+      502,
+      "The AI service could not answer right now. Please try again.",
+    );
+  }
+
+  const upstreamBody = upstream.body;
   const encoder = new TextEncoder();
+  let removeAbortListener: (() => void) | undefined;
+
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
+      const reader = upstreamBody.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const stats: SseStreamStats = {
+        emittedAnyText: false,
+        sawThoughtPart: false,
+        finishReason: undefined,
+      };
+
+      const onParentAbort = () => {
+        void upstreamBody.cancel().catch(() => {});
+      };
+      if (params.signal.aborted) {
+        onParentAbort();
+      } else {
+        params.signal.addEventListener("abort", onParentAbort, { once: true });
+        removeAbortListener = () => params.signal.removeEventListener("abort", onParentAbort);
+      }
+
       try {
-        for await (const chunk of responseStream) {
+        while (true) {
           if (params.signal.aborted) break;
-          const text = extractChunkText(chunk);
-          if (text) {
-            controller.enqueue(encoder.encode(text));
+          const step = await reader.read();
+          if (step.done) break;
+          buffer += decoder.decode(step.value, { stream: true });
+          let newlineIndex = buffer.indexOf("\n");
+          while (newlineIndex !== -1) {
+            const line = buffer.slice(0, newlineIndex);
+            buffer = buffer.slice(newlineIndex + 1);
+            processSseLine(line, controller, encoder, stats);
+            newlineIndex = buffer.indexOf("\n");
           }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim() && !params.signal.aborted) {
+          processSseLine(buffer, controller, encoder, stats);
+        }
+        if (!stats.emittedAnyText && !params.signal.aborted) {
+          console.error("Project assistant provider failed", {
+            stage: "stream",
+            name: stats.sawThoughtPart ? "ThoughtOnlyModelResponse" : "EmptyModelResponse",
+            code: stats.finishReason,
+            httpStatus: 200,
+            requestId: undefined,
+          });
         }
         controller.close();
       } catch (error) {
@@ -1184,9 +1802,31 @@ export async function createAssistantStreamResponse(params: {
           controller.enqueue(encoder.encode("\n\n[Stream interrupted. Please try again.]"));
         }
         controller.close();
+      } finally {
+        removeAbortListener?.();
+        removeAbortListener = undefined;
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore lock release errors after cancellation.
+        }
+      }
+    },
+    async cancel() {
+      removeAbortListener?.();
+      removeAbortListener = undefined;
+      try {
+        await upstreamBody.cancel();
+      } catch {
+        // Ignore upstream cancel errors.
       }
     },
   });
+
+  const timingParts: string[] = [];
+  if (params.timings?.authMs !== undefined) timingParts.push(`auth;dur=${Math.round(params.timings.authMs)}`);
+  if (params.timings?.dbMs !== undefined) timingParts.push(`db;dur=${Math.round(params.timings.dbMs)}`);
+  timingParts.push(`gemini_ttft;dur=${geminiHeadersMs}`);
 
   return new Response(body, {
     status: 200,
@@ -1194,6 +1834,8 @@ export async function createAssistantStreamResponse(params: {
       "Content-Type": "text/plain; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
+      "X-Accel-Buffering": "no",
+      "Server-Timing": timingParts.join(", "),
     },
   });
 }

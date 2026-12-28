@@ -1,19 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGenerateContentStream, mockGoogleGenAIOptions, mockCreateClient } = vi.hoisted(() => ({
-  mockGenerateContentStream: vi.fn(),
-  mockGoogleGenAIOptions: [] as Array<Record<string, unknown>>,
+const { mockCreateClient } = vi.hoisted(() => ({
   mockCreateClient: vi.fn(),
-}));
-
-vi.mock("@google/genai", () => ({
-  ThinkingLevel: { LOW: "LOW", MEDIUM: "MEDIUM", HIGH: "HIGH", MINIMAL: "MINIMAL" },
-  GoogleGenAI: class MockGoogleGenAI {
-    models = { generateContentStream: mockGenerateContentStream };
-    constructor(options: Record<string, unknown>) {
-      mockGoogleGenAIOptions.push(options);
-    }
-  },
 }));
 
 vi.mock("@supabase/supabase-js", () => ({
@@ -27,16 +15,23 @@ import {
   buildAssistantSystemPrompt,
   buildGeminiContents,
   classifyGatewayError,
+  compactContextForPrompt,
   extractBearerToken,
   extractProviderErrorInfo,
   MAX_HISTORY_MESSAGES,
+  selectAssistantDomains,
   trimHistoryForModel,
   type ProjectAssistantContext,
 } from "./assistant";
 import {
+  AUTH_TIMEOUT_MS,
   authenticateAssistantRequest,
+  CORE_DB_TIMEOUT_MS,
   createAssistantStreamResponse,
+  fetchWithTimeout,
+  GEMINI_TTFT_TIMEOUT_MS,
   loadProjectAssistantContext,
+  OPTIONAL_DB_TIMEOUT_MS,
 } from "./assistant.server";
 import { handleAssistantPost } from "@/routes/api/assistant";
 
@@ -62,7 +57,7 @@ function makeFakeSupabase(options?: {
   legacyMissing?: boolean;
   documents?: Record<string, unknown>[];
   tableOverrides?: Record<string, { data: unknown[] | null; error: unknown }>;
-  calls?: Array<{ table: string; filters: Array<[string, string, unknown]> }>;
+  calls?: Array<{ table: string; filters: Array<[string, string, unknown]>; select?: string }>;
 }) {
   const calls = options?.calls ?? [];
   const projectRow =
@@ -137,7 +132,10 @@ function makeFakeSupabase(options?: {
       }),
     },
     from(table: string) {
-      const record = { table, filters: [] as Array<[string, string, unknown]> };
+      const record: { table: string; filters: Array<[string, string, unknown]>; select?: string } = {
+        table,
+        filters: [],
+      };
       calls.push(record);
       const resolveTable = (): { data: unknown[] | null; error: unknown } => {
         if (options?.legacyMissing && legacyTables.includes(table)) {
@@ -180,7 +178,10 @@ function makeFakeSupabase(options?: {
         return { data: tableData[table] ?? [], error: null };
       };
       const chain: Record<string, unknown> = {
-        select: () => chain,
+        select: (cols?: string) => {
+          if (cols !== undefined) record.select = cols;
+          return chain;
+        },
         eq: (col: string, val: unknown) => {
           record.filters.push(["eq", col, val]);
           return chain;
@@ -403,13 +404,13 @@ describe("assistant auth, project scoping & streaming", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mockGoogleGenAIOptions.length = 0;
     process.env["SUPABASE_URL"] = "https://example.supabase.co";
     process.env["SUPABASE_PUBLISHABLE_KEY"] = "sb_publishable_test";
     process.env["GEMINI_API_KEY"] = "test-gemini-key";
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     if (prevUrl === undefined) delete process.env["SUPABASE_URL"];
     else process.env["SUPABASE_URL"] = prevUrl;
     if (prevKey === undefined) delete process.env["SUPABASE_PUBLISHABLE_KEY"];
@@ -467,8 +468,8 @@ describe("assistant auth, project scoping & streaming", () => {
     expect(docsCall?.filters).toContainEqual(["eq", "project_id", PROJECT_ID]);
 
     const prompt = buildAssistantSystemPrompt(ctx);
-    expect(prompt).toContain("APPROVED / RECORDED");
-    expect(prompt).toContain("ESTIMATED / INDICATIVE");
+    expect(prompt).toContain("approved/recorded figures");
+    expect(prompt).toContain("indicative estimates");
     expect(prompt).toContain("plan-a.pdf");
     expect(prompt).toContain("moduleAvailability");
   });
@@ -923,13 +924,16 @@ describe("assistant auth, project scoping & streaming", () => {
 
     const prompt = buildAssistantSystemPrompt(sampleContext);
     expect(sampleContext.advisorChecks).toBeUndefined();
-    expect(prompt).toContain("construction project advisor");
-    expect(prompt).toContain("first 1-2 sentences");
-    expect(prompt).toContain("Arabic or English");
+    expect(prompt).toContain("Project Advisor");
+    expect(prompt).toContain("no more than 2 sentences");
+    expect(prompt).toContain("التقييم العام / Overall assessment");
+    expect(prompt).toContain("أهم النتائج الحرجة / Critical findings");
+    expect(prompt).toContain("الإجراءات الموصى بها / Recommended actions");
+    expect(prompt).toContain("120–180 Arabic words");
     expect(prompt).toContain("AT MOST ONE focused clarification question");
-    expect(prompt).toContain("mobile screen");
+    expect(prompt).toContain("Never leave a sentence or section incomplete");
     expect(prompt).toContain("Never claim to have created, edited, approved, issued, saved, or deleted");
-    expect(prompt).toContain("[Advisor Checks]");
+    expect(prompt).toContain("profitabilityGuard");
     expect(prompt).toContain('"varianceStatus":"over_committed"');
     expect(prompt).toContain('"boqMinusTakeoff":2.5');
   });
@@ -941,26 +945,47 @@ describe("assistant auth, project scoping & streaming", () => {
     });
   });
 
-  it("streams Gemini generateContentStream text chunks and preserves multi-turn history", async () => {
+  it("streams Gemini REST SSE text chunks and preserves multi-turn history", async () => {
     const sb = makeFakeSupabase({ legacyMissing: true });
     mockCreateClient.mockReturnValue(sb);
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
 
-    mockGenerateContentStream.mockImplementationOnce(async function* () {
-      yield {
-        candidates: [
-          {
-            content: {
-              parts: [
-                { text: "internal thought", thought: true },
-                { text: "Budget is " },
-              ],
-            },
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          { text: "internal thought", thought: true },
+                          { text: "Budget is " },
+                        ],
+                      },
+                    },
+                  ],
+                })}\n\n`,
+              ),
+            );
+            controller.enqueue(encoder.encode(": keep-alive\n\n"));
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: "$100,000 [Project]." }] } }],
+                })}\n\ndata: [DONE]\n\n`,
+              ),
+            );
+            controller.close();
           },
-        ],
-      };
-      yield { text: undefined };
-      yield { text: "$100,000 [Project]." };
-    });
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
 
     const okRes = await handleAssistantPost(
       new Request("http://localhost/api/assistant", {
@@ -983,28 +1008,43 @@ describe("assistant auth, project scoping & streaming", () => {
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get("Cache-Control")).toBe("no-store");
     expect(okRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(okRes.headers.get("X-Accel-Buffering")).toBe("no");
+    const serverTiming = okRes.headers.get("Server-Timing") ?? "";
+    expect(serverTiming).toContain("auth;dur=");
+    expect(serverTiming).toContain("db;dur=");
+    expect(serverTiming).toContain("gemini_ttft;dur=");
     expect(await okRes.text()).toBe("Budget is $100,000 [Project].");
 
-    expect(mockGoogleGenAIOptions[0]).toMatchObject({
-      apiKey: "test-gemini-key",
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    const [calledUrl, calledInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(calledUrl).toBe(
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:streamGenerateContent?alt=sse",
+    );
+    expect(calledUrl).not.toContain("test-gemini-key");
+    expect(calledInit.method).toBe("POST");
+    expect(calledInit.headers).toEqual({
+      "Content-Type": "application/json",
+      "x-goog-api-key": "test-gemini-key",
     });
-    expect(mockGenerateContentStream).toHaveBeenCalledWith({
-      model: "gemini-helium",
-      contents: [
-        { role: "user", parts: [{ text: "Hi" }] },
-        { role: "model", parts: [{ text: "Hello" }] },
-        { role: "user", parts: [{ text: "Summarize budget" }] },
-      ],
-      config: expect.objectContaining({
-        systemInstruction: expect.stringContaining("PROJECT CONTEXT JSON:"),
-        maxOutputTokens: 900,
-        thinkingConfig: { thinkingLevel: "LOW" },
-        abortSignal: expect.any(AbortSignal),
-      }),
+    expect(calledInit.signal).toBeInstanceOf(AbortSignal);
+    const parsedBody = JSON.parse(String(calledInit.body)) as {
+      systemInstruction: { parts: Array<{ text: string }> };
+      contents: unknown;
+      generationConfig: Record<string, unknown>;
+    };
+    expect(parsedBody.systemInstruction.parts[0]?.text).toContain("PROJECT CONTEXT JSON:");
+    expect(parsedBody.contents).toEqual([
+      { role: "user", parts: [{ text: "Hi" }] },
+      { role: "model", parts: [{ text: "Hello" }] },
+      { role: "user", parts: [{ text: "Summarize budget" }] },
+    ]);
+    expect(parsedBody.generationConfig).toEqual({
+      maxOutputTokens: 1400,
+      thinkingConfig: { thinkingLevel: "LOW" },
     });
 
-    mockGenerateContentStream.mockRejectedValueOnce(new FakeApiError("no credits", 402));
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: 402, message: "no credits" } }), { status: 402 }),
+    );
     const creditRes = await handleAssistantPost(
       new Request("http://localhost/api/assistant", {
         method: "POST",
@@ -1023,8 +1063,13 @@ describe("assistant auth, project scoping & streaming", () => {
       error: expect.stringContaining("credits are exhausted"),
     });
 
-    mockGenerateContentStream.mockRejectedValueOnce(
-      new FakeApiError("quota hit", 429, "RESOURCE_EXHAUSTED"),
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "quota hit" },
+        }),
+        { status: 429 },
+      ),
     );
     const rateRes = await handleAssistantPost(
       new Request("http://localhost/api/assistant", {
@@ -1042,10 +1087,28 @@ describe("assistant auth, project scoping & streaming", () => {
     expect(rateRes.status).toBe(429);
 
     const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID);
-    mockGenerateContentStream.mockImplementationOnce(async function* () {
-      yield { text: "Partial " };
-      throw new Error("boom secret");
-    });
+    let sentFirst = false;
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (!sentFirst) {
+              sentFirst = true;
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    candidates: [{ content: { parts: [{ text: "Partial " }] } }],
+                  })}\n\n`,
+                ),
+              );
+              return;
+            }
+            controller.error(new Error("boom secret"));
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
     const interrupted = await createAssistantStreamResponse({
       context: ctx,
       messages: [{ role: "user", content: "Hi" }],
@@ -1057,17 +1120,135 @@ describe("assistant auth, project scoping & streaming", () => {
     expect(interruptedText).not.toContain("boom secret");
   });
 
+  it("handles split SSE frames, CRLF, UTF-8 Arabic chunks, trailing EOF lines, and in-stream errors safely", async () => {
+    const sb = makeFakeSupabase({ legacyMissing: true });
+    const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    const frame1 =
+      ": comment line\r\n" +
+      `data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "الميزانية " }] } }],
+      })}\r\n\r\n`;
+    const frame2 =
+      `data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "المعتمدة 100 ألف." }] } }],
+      })}`; // intentionally no trailing newline
+    const rawBytes = encoder.encode(frame1 + frame2);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            // Split mid-UTF-8 character and mid-JSON line.
+            for (let i = 0; i < rawBytes.length; i += 7) {
+              controller.enqueue(rawBytes.subarray(i, i + 7));
+            }
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+
+    const splitRes = await createAssistantStreamResponse({
+      context: ctx,
+      messages: [{ role: "user", content: "ملخص" }],
+      signal: new AbortController().signal,
+    });
+    expect(await splitRes.text()).toBe("الميزانية المعتمدة 100 ألف.");
+
+    // In-stream JSON error frame must not leak provider message text.
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: "Start " }] } }],
+                })}\n\n` +
+                  `data: ${JSON.stringify({
+                    error: {
+                      code: 429,
+                      status: "RESOURCE_EXHAUSTED",
+                      message: "SECRET_INTERNAL_QUOTA_DETAIL",
+                    },
+                  })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    const errStreamRes = await createAssistantStreamResponse({
+      context: ctx,
+      messages: [{ role: "user", content: "Hi" }],
+      signal: new AbortController().signal,
+    });
+    const errStreamText = await errStreamRes.text();
+    expect(errStreamText).toContain("Start ");
+    expect(errStreamText).toContain("[Stream interrupted.");
+    expect(errStreamText).not.toContain("SECRET_INTERNAL_QUOTA_DETAIL");
+    expect(consoleSpy).toHaveBeenCalledWith(
+      "Project assistant provider failed",
+      expect.objectContaining({
+        stage: "stream",
+        name: "ApiError",
+        code: "RESOURCE_EXHAUSTED",
+        httpStatus: 429,
+      }),
+    );
+
+    // Null body on 200 response fails cleanly with 502.
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
+    await expect(
+      createAssistantStreamResponse({
+        context: ctx,
+        messages: [{ role: "user", content: "Hi" }],
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    // Malformed SSE JSON interrupts cleanly without leaking raw payload.
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode("data: {BAD_JSON_SECRET\n\n"));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    const badJsonRes = await createAssistantStreamResponse({
+      context: ctx,
+      messages: [{ role: "user", content: "Hi" }],
+      signal: new AbortController().signal,
+    });
+    const badJsonText = await badJsonRes.text();
+    expect(badJsonText).toContain("[Stream interrupted.");
+    expect(badJsonText).not.toContain("BAD_JSON_SECRET");
+
+    consoleSpy.mockRestore();
+  });
+
   it("extracts nested error.body payloads and logs only stage, name, code, httpStatus, and requestId", async () => {
     const sb = makeFakeSupabase({ legacyMissing: true });
     mockCreateClient.mockReturnValue(sb);
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
 
-    mockGenerateContentStream.mockRejectedValueOnce(
-      Object.assign(new Error('400 API error occurred: {"httpMeta":{"response":{},"request":{}}}'), {
-        name: "ApiError",
-        status: 400,
-        headers: new Headers({ "x-request-id": "req-abc-123" }),
-        body: JSON.stringify([
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify([
           {
             error: {
               code: 400,
@@ -1077,7 +1258,11 @@ describe("assistant auth, project scoping & streaming", () => {
             },
           },
         ]),
-      }),
+        {
+          status: 400,
+          headers: { "x-request-id": "req-abc-123" },
+        },
+      ),
     );
 
     const res = await handleAssistantPost(
@@ -1128,6 +1313,8 @@ describe("assistant auth, project scoping & streaming", () => {
     const sb = makeFakeSupabase({ legacyMissing: true });
     mockCreateClient.mockReturnValue(sb);
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
 
     delete process.env["GEMINI_API_KEY"];
     const missingRes = await handleAssistantPost(
@@ -1148,7 +1335,7 @@ describe("assistant auth, project scoping & streaming", () => {
     expect((await missingRes.json()) as { error: string }).toEqual({
       error: "AI assistant service is not available right now. Check workspace AI configuration.",
     });
-    expect(mockGenerateContentStream).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(consoleSpy).toHaveBeenCalledWith("Project assistant provider failed", {
       stage: "config",
       name: "MissingApiKey",
@@ -1160,3 +1347,492 @@ describe("assistant auth, project scoping & streaming", () => {
     consoleSpy.mockRestore();
   });
 });
+
+describe("question-aware context selection, compaction & query scoping", () => {
+  it("selects minimal domains for English and Arabic questions and falls back to all for broad queries", () => {
+    const finEn = selectAssistantDomains([{ role: "user", content: "How much budget is left?" }]);
+    expect(finEn.broad).toBe(false);
+    expect(finEn.domains).toEqual(["financials"]);
+    expect(finEn.includeDocumentExtraction).toBe(false);
+
+    const finAr = selectAssistantDomains([{ role: "user", content: "كم المتبقي من الميزانية؟" }]);
+    expect(finAr.broad).toBe(false);
+    expect(finAr.domains).toEqual(["financials"]);
+    expect(finAr.includeDocumentExtraction).toBe(false);
+
+    const drawAr = selectAssistantDomains([{ role: "user", content: "ما هي المخططات غير المعتمدة؟" }]);
+    expect(drawAr.broad).toBe(false);
+    expect(drawAr.domains).toContain("drawings");
+    expect(drawAr.domains).not.toContain("financials");
+    expect(drawAr.includeDocumentExtraction).toBe(true);
+
+    const compareAr = selectAssistantDomains([
+      { role: "user", content: "قارن جدول الكميات مع حصر الكميات" },
+    ]);
+    expect(compareAr.domains).toContain("boq");
+    expect(compareAr.domains).toContain("takeoff");
+    expect(compareAr.domains).toContain("drawings");
+
+    const proc = selectAssistantDomains([{ role: "user", content: "Any material shortfall in procurement?" }]);
+    expect(proc.domains).toContain("procurement");
+    expect(proc.domains).toContain("boq");
+    expect(proc.domains).toContain("financials");
+
+    const broadAr = selectAssistantDomains([{ role: "user", content: "ملخص شامل للمشروع" }]);
+    expect(broadAr.broad).toBe(true);
+    expect(broadAr.domains).toHaveLength(8);
+
+    const followUp = selectAssistantDomains([
+      { role: "user", content: "كم المتبقي من الميزانية؟" },
+      { role: "assistant", content: "المتبقي ..." },
+      { role: "user", content: "تفاصيل؟" },
+    ]);
+    expect(followUp.domains).toEqual(["financials"]);
+  });
+
+  it("compacts row null/empty noise while preserving explicit top-level nulls", () => {
+    const sample = {
+      project: { id: PROJECT_ID, name: "Villa", location: null },
+      financials: { actualCost: null, approvedBudget: null, recordCounts: { expenses: 0 } },
+      advisorChecks: { budgetVsActual: { varianceStatus: "insufficient_data", actualCost: null } },
+      drawings: {
+        items: [{ fileName: "a.pdf", notes: null, warnings: [] }],
+      },
+      moduleAvailability: {
+        takeoff: false,
+        boq: false,
+        measurementReviews: false,
+        procurementWorkflows: false,
+        invoiceDraftLines: false,
+      },
+      unavailableReason: {
+        takeoff: "Not loaded",
+        boq: null,
+        measurementReviews: null,
+        procurementWorkflows: null,
+        invoiceDraftLines: null,
+      },
+    } as unknown as ProjectAssistantContext;
+
+    const compacted = compactContextForPrompt(sample) as Record<string, unknown>;
+    expect((compacted["financials"] as Record<string, unknown>)["actualCost"]).toBeNull();
+    expect((compacted["project"] as Record<string, unknown>)["location"]).toBeNull();
+    expect((compacted["unavailableReason"] as Record<string, unknown>)["boq"]).toBeNull();
+    const items = ((compacted["drawings"] as Record<string, unknown>)["items"] as Array<Record<string, unknown>>);
+    expect("notes" in items[0]!).toBe(false);
+    expect("warnings" in items[0]!).toBe(false);
+  });
+
+  it("skips unrelated queries, drops extracted_data on finance-only requests, and scopes review events", async () => {
+    const finCalls: Array<{ table: string; filters: Array<[string, string, unknown]>; select?: string }> = [];
+    const finSb = makeFakeSupabase({ legacyMissing: false, calls: finCalls });
+    const finCtx = await loadProjectAssistantContext(finSb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "كم المتبقي من الميزانية؟" }],
+    });
+
+    expect(finCtx.loadedDomains).toEqual(["financials"]);
+    expect(finCtx.financials.actualCost).toBe("25000.00");
+    const finTables = finCalls.map((c) => c.table);
+    expect(finTables).not.toContain("takeoff_items");
+    expect(finTables).not.toContain("boqs");
+    expect(finTables).not.toContain("procurement_items");
+    expect(finTables).not.toContain("labor_entries");
+    expect(finTables).not.toContain("milestones");
+    expect(finTables).not.toContain("measurement_review_events");
+    // No duplicate limit(1) probe on receivable_lines
+    expect(finTables.filter((t) => t === "receivable_lines")).toHaveLength(1);
+    const finDocs = finCalls.find((c) => c.table === "documents");
+    expect(finDocs?.select).not.toContain("extracted_data");
+
+    const drawCalls: Array<{ table: string; filters: Array<[string, string, unknown]>; select?: string }> = [];
+    const drawSb = makeFakeSupabase({ legacyMissing: false, calls: drawCalls });
+    const drawCtx = await loadProjectAssistantContext(drawSb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "ما هي المخططات غير المعتمدة؟" }],
+    });
+
+    expect(drawCtx.financials.actualCost).toBeNull();
+    expect(drawCtx.financials.approvedBudget).toBeNull();
+    const checks = buildAssistantAdvisorChecks(drawCtx);
+    expect(checks.budgetVsActual.varianceStatus).toBe("insufficient_data");
+    const reviewCall = drawCalls.find((c) => c.table === "measurement_review_events");
+    expect(reviewCall?.filters).toContainEqual(["in", "document_id", ["doc-1"]]);
+    const drawDocs = drawCalls.find((c) => c.table === "documents");
+    expect(drawDocs?.select).toContain("extracted_data");
+  });
+});
+
+describe("executive response quality, financial guardrails & Arabic overview rules", () => {
+  it("guards against treating zero recorded costs, remaining budget, or contract value as profit", async () => {
+    const zeroCostSb = makeFakeSupabase({
+      legacyMissing: true,
+      tableOverrides: {
+        expenses: { data: [], error: null },
+        purchase_orders: { data: [], error: null },
+        budget_revisions: { data: [], error: null },
+        receivables: {
+          data: [
+            {
+              id: "r1",
+              project_id: PROJECT_ID,
+              reference: "INV-001",
+              issue_date: "2026-01-01",
+              due_date: null,
+              currency: "USD",
+              total_amount: 50000,
+              status: "issued",
+              source_boq_id: null,
+              notes: null,
+            },
+          ],
+          error: null,
+        },
+        payments: { data: [], error: null },
+        exchange_rates: { data: [], error: null },
+      },
+    });
+
+    const zeroCostCtx = await loadProjectAssistantContext(zeroCostSb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "أعطني ملخص شامل للمشروع والربح المتوقع" }],
+    });
+    const zeroChecks = buildAssistantAdvisorChecks(zeroCostCtx);
+    expect(zeroCostCtx.financials.actualCost).toBe("0.00");
+    expect(zeroCostCtx.financials.remainingBudget).toBe("100000.00");
+    expect(zeroChecks.profitabilityGuard).toMatchObject({
+      financialsLoaded: true,
+      hasZeroRecordedExpenses: true,
+      profitDeterminable: false,
+    });
+    expect(zeroChecks.profitabilityGuard.reason).toContain("NOT profit");
+
+    const unloadedSb = makeFakeSupabase({ legacyMissing: true });
+    const unloadedCtx = await loadProjectAssistantContext(unloadedSb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "ما هي المخططات غير المعتمدة؟" }],
+    });
+    const unloadedChecks = buildAssistantAdvisorChecks(unloadedCtx);
+    expect(unloadedChecks.profitabilityGuard).toMatchObject({
+      financialsLoaded: false,
+      hasZeroRecordedExpenses: false,
+      profitDeterminable: false,
+    });
+
+    const recordedCostSb = makeFakeSupabase({ legacyMissing: true });
+    const recordedCostCtx = await loadProjectAssistantContext(recordedCostSb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "كم المتبقي من الميزانية؟" }],
+    });
+    const recordedChecks = buildAssistantAdvisorChecks(recordedCostCtx);
+    expect(recordedCostCtx.financials.actualCost).toBe("25000.00");
+    expect(recordedChecks.profitabilityGuard).toMatchObject({
+      financialsLoaded: true,
+      hasZeroRecordedExpenses: false,
+      profitDeterminable: false,
+    });
+  });
+
+  it("enforces concise Arabic overview structure, prioritization, business impact, clean terminology, and complete endings", async () => {
+    const sb = makeFakeSupabase({ legacyMissing: true });
+    const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID, {
+      messages: [{ role: "user", content: "ملخص شامل عن حالة المشروع" }],
+    });
+    const prompt = buildAssistantSystemPrompt(ctx);
+
+    // Executive lead & exact 3-part broad structure
+    expect(prompt).toContain("direct executive conclusion in no more than 2 sentences");
+    expect(prompt).toContain("1. التقييم العام / Overall assessment");
+    expect(prompt).toContain("2. أهم النتائج الحرجة / Critical findings");
+    expect(prompt).toContain("3. الإجراءات الموصى بها / Recommended actions");
+    expect(prompt).toContain("approximately 120–180 Arabic words");
+
+    // Financial accuracy & zero-vs-missing distinction
+    expect(prompt).toContain("Never call remaining budget");
+    expect(prompt).toContain("zero recorded actual costs");
+    expect(prompt).toContain("Never calculate or imply expected profit");
+    expect(prompt).toContain("zero recorded transactions");
+    expect(prompt).toContain("unloaded domains");
+    expect(prompt).toContain("Never treat missing or unloaded data as 0");
+
+    // Prioritization, business implication, natural terminology, clean sources & completeness
+    expect(prompt).toContain("ranked strictly by contractor impact");
+    expect(prompt).toContain("business implication");
+    expect(prompt).toContain("without repeating figures already stated");
+    expect(prompt).toContain("Do NOT use database field names, table names, raw status codes");
+    expect(prompt).toContain("ONLY when they help verify an important claim");
+    expect(prompt).toContain("end with one concrete immediate next step");
+    expect(prompt).toContain("Never leave a sentence or section incomplete");
+    expect(prompt).toContain("الميزانية المعتمدة");
+    expect(prompt).toContain("التكاليف الفعلية المسجلة");
+    expect(prompt).toContain("single most important business decision");
+    expect(prompt).toContain("Clearly separate available budget (الميزانية المتاحة), contract revenue/value (إيرادات/قيمة العقد), and actual profit (الربح الفعلي)");
+  });
+
+  it("logs safe ThoughtOnlyModelResponse metadata when upstream returns only thought parts", async () => {
+    const sb = makeFakeSupabase({ legacyMissing: true });
+    const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const encoder = new TextEncoder();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  candidates: [
+                    {
+                      finishReason: "MAX_TOKENS",
+                      content: {
+                        parts: [{ text: "private reasoning", thought: true }],
+                      },
+                    },
+                  ],
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+
+    const res = await createAssistantStreamResponse({
+      context: ctx,
+      messages: [{ role: "user", content: "ملخص شامل" }],
+      signal: new AbortController().signal,
+    });
+    expect(await res.text()).toBe("");
+    expect(consoleSpy).toHaveBeenCalledWith("Project assistant provider failed", {
+      stage: "stream",
+      name: "ThoughtOnlyModelResponse",
+      code: "MAX_TOKENS",
+      httpStatus: 200,
+      requestId: undefined,
+    });
+    consoleSpy.mockRestore();
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("upstream timeout parity & AbortSignal propagation", () => {
+  const prevUrl = process.env["SUPABASE_URL"];
+  const prevKey = process.env["SUPABASE_PUBLISHABLE_KEY"];
+  const prevGeminiKey = process.env["GEMINI_API_KEY"];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    process.env["SUPABASE_URL"] = "https://example.supabase.co";
+    process.env["SUPABASE_PUBLISHABLE_KEY"] = "sb_publishable_test";
+    process.env["GEMINI_API_KEY"] = "test-gemini-key";
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    if (prevUrl === undefined) delete process.env["SUPABASE_URL"];
+    else process.env["SUPABASE_URL"] = prevUrl;
+    if (prevKey === undefined) delete process.env["SUPABASE_PUBLISHABLE_KEY"];
+    else process.env["SUPABASE_PUBLISHABLE_KEY"] = prevKey;
+    if (prevGeminiKey === undefined) delete process.env["GEMINI_API_KEY"];
+    else process.env["GEMINI_API_KEY"] = prevGeminiKey;
+  });
+
+  it("matches Cloudflare Worker timeout constants exactly", () => {
+    expect(AUTH_TIMEOUT_MS).toBe(6_000);
+    expect(CORE_DB_TIMEOUT_MS).toBe(10_000);
+    expect(OPTIONAL_DB_TIMEOUT_MS).toBe(6_000);
+    expect(GEMINI_TTFT_TIMEOUT_MS).toBe(30_000);
+  });
+
+  it("times out stalled Supabase Auth requests at 6 seconds with HTTP 504", async () => {
+    const sb = makeFakeSupabase();
+    sb.auth.getClaims.mockImplementation(() => new Promise(() => {}));
+    mockCreateClient.mockReturnValue(sb);
+
+    const authPromise = authenticateAssistantRequest(
+      new Request("http://localhost/api/assistant", {
+        headers: { Authorization: `Bearer ${FAKE_JWT}` },
+      }),
+    );
+    const assertion = expect(authPromise).rejects.toMatchObject({
+      status: 504,
+      message: expect.stringMatching(/timed out/i),
+    });
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await assertion;
+  });
+
+  it("times out stalled core Supabase project lookups at 10 seconds with HTTP 504", async () => {
+    const hangingCoreSb = {
+      auth: makeFakeSupabase().auth,
+      from() {
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          maybeSingle: () => new Promise(() => {}),
+        };
+        return chain;
+      },
+    };
+
+    const ctxPromise = loadProjectAssistantContext(hangingCoreSb as never, PROJECT_ID);
+    const assertion = expect(ctxPromise).rejects.toMatchObject({
+      status: 504,
+      message: expect.stringMatching(/timed out/i),
+    });
+    await vi.advanceTimersByTimeAsync(CORE_DB_TIMEOUT_MS);
+    await assertion;
+  });
+
+  it("degrades gracefully when an optional Supabase query times out at 6 seconds", async () => {
+    const baseSb = makeFakeSupabase();
+    const slowOptionalSb = {
+      auth: baseSb.auth,
+      from(table: string) {
+        if (table === "boqs") {
+          const chain: Record<string, unknown> = {
+            select: () => chain,
+            eq: () => chain,
+            order: () => chain,
+            limit: () => new Promise(() => {}),
+          };
+          return chain;
+        }
+        return baseSb.from(table);
+      },
+    };
+
+    const ctxPromise = loadProjectAssistantContext(slowOptionalSb as never, PROJECT_ID);
+    await vi.advanceTimersByTimeAsync(OPTIONAL_DB_TIMEOUT_MS);
+    const ctx = await ctxPromise;
+
+    expect(ctx.financials.actualCost).toBe("25000.00");
+    expect(ctx.moduleAvailability.boq).toBe(false);
+    expect(ctx.unavailableReason.boq).toContain("permission or network error");
+  });
+
+  it("aborts Gemini TTFB after 30 seconds and returns HTTP 504 without leaking internals", async () => {
+    const sb = makeFakeSupabase({ legacyMissing: true });
+    mockCreateClient.mockReturnValue(sb);
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn<typeof fetch>((_url, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        capturedSignal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const postPromise = handleAssistantPost(
+      new Request("http://localhost/api/assistant", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${FAKE_JWT}`,
+        },
+        body: JSON.stringify({
+          projectId: PROJECT_ID,
+          messages: [{ role: "user", content: "Summarize budget" }],
+        }),
+      }),
+    );
+
+    await vi.advanceTimersByTimeAsync(GEMINI_TTFT_TIMEOUT_MS);
+    const res = await postPromise;
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(res.status).toBe(504);
+    expect((await res.json()) as { error: string }).toEqual({
+      error: "The AI service timed out before replying. Please try again.",
+    });
+    expect(consoleSpy).toHaveBeenCalledWith(
+      "Project assistant provider failed",
+      expect.objectContaining({
+        stage: "request",
+        name: "TimeoutError",
+      }),
+    );
+    consoleSpy.mockRestore();
+  });
+
+  it("does not interrupt a valid ongoing Gemini stream lasting longer than 30 seconds", async () => {
+    const sb = makeFakeSupabase({ legacyMissing: true });
+    const ctx = await loadProjectAssistantContext(sb as never, PROJECT_ID);
+    const encoder = new TextEncoder();
+
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  candidates: [{ content: { parts: [{ text: "First chunk " }] } }],
+                })}\n\n`,
+              ),
+            );
+            setTimeout(() => {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    candidates: [{ content: { parts: [{ text: "after 45 seconds." }] } }],
+                  })}\n\n`,
+                ),
+              );
+              controller.close();
+            }, GEMINI_TTFT_TIMEOUT_MS + 15_000);
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await createAssistantStreamResponse({
+      context: ctx,
+      messages: [{ role: "user", content: "Summarize budget" }],
+      signal: new AbortController().signal,
+    });
+
+    const textPromise = res.text();
+    await vi.advanceTimersByTimeAsync(GEMINI_TTFT_TIMEOUT_MS + 15_000);
+    expect(await textPromise).toBe("First chunk after 45 seconds.");
+  });
+
+  it("propagates parent AbortSignal and distinguishes timeout from caller abort in fetchWithTimeout", async () => {
+    const fetchMock = vi.fn((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        });
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const timeoutPromise = fetchWithTimeout("https://example.supabase.co/auth/v1/user", undefined, AUTH_TIMEOUT_MS);
+    const timeoutCheck = expect(timeoutPromise).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(AUTH_TIMEOUT_MS);
+    await timeoutCheck;
+
+    const parentController = new AbortController();
+    const abortPromise = fetchWithTimeout(
+      "https://example.supabase.co/auth/v1/user",
+      undefined,
+      AUTH_TIMEOUT_MS,
+      parentController.signal,
+    );
+    const abortCheck = expect(abortPromise).rejects.toMatchObject({ name: "AbortError" });
+    parentController.abort();
+    await abortCheck;
+  });
+});
+
+
+
+

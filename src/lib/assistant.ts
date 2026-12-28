@@ -5,7 +5,7 @@ export const MAX_HISTORY_MESSAGES = 8;
 export const MAX_REQUEST_MESSAGES = 10;
 export const MAX_MESSAGE_CHARS = 2_000;
 export const MAX_REQUEST_BODY_BYTES = 32_768;
-export const MAX_OUTPUT_TOKENS = 900;
+export const MAX_OUTPUT_TOKENS = 1400;
 export const MAX_CONTEXT_DOCUMENTS = 12;
 export const MAX_CONTEXT_OTHER_DOCUMENTS = 12;
 export const MAX_CANDIDATES_PER_DOCUMENT = 10;
@@ -116,7 +116,27 @@ export type AssistantOtherDocumentSummary = {
   extractedSummary: string | null;
 };
 
+export const ASSISTANT_DOMAINS = [
+  "financials",
+  "drawings",
+  "documents",
+  "takeoff",
+  "boq",
+  "procurement",
+  "schedule",
+  "labor",
+] as const;
+
+export type AssistantDomain = (typeof ASSISTANT_DOMAINS)[number];
+
+export type AssistantDomainSelection = {
+  broad: boolean;
+  domains: AssistantDomain[];
+  includeDocumentExtraction: boolean;
+};
+
 export type ProjectAssistantContext = {
+  loadedDomains?: AssistantDomain[];
   project: {
     id: string;
     code: string;
@@ -471,6 +491,12 @@ export type AssistantAdvisorChecks = {
     financialIssuesCount: number;
     truncatedSections: string[];
   };
+  profitabilityGuard: {
+    financialsLoaded: boolean;
+    hasZeroRecordedExpenses: boolean;
+    profitDeterminable: false;
+    reason: string;
+  };
 };
 
 function parseDecimalCents(raw: string | null | undefined): bigint | null {
@@ -506,12 +532,237 @@ function roundQty(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
 
+const ALL_DOMAINS: AssistantDomain[] = [...ASSISTANT_DOMAINS];
+
+const DOMAIN_PATTERNS: Array<{ domain: AssistantDomain; regex: RegExp }> = [
+  {
+    domain: "financials",
+    regex:
+      /\b(budget|cost|costs|expense|expenses|spend|spending|spent|money|profit|loss|margin|contract|revenue|invoice|invoices|receivable|receivables|payable|payables|payment|payments|cash|balance|revision|revisions|currency|fx|exchange|overrun|commit|commitment|commitments|variance)\b|ميزاني|تكلف|تكاليف|مصاريف|مصروف|انفاق|إنفاق|صرف|ربح|خسار|هامش|عقد|إيراد|ايراد|فاتور|فواتير|مستحق|دفع|دفعات|سداد|نقد|سيول|تعديل|التزام|التزامات|عجز/i,
+  },
+  {
+    domain: "drawings",
+    regex:
+      /\b(drawing|drawings|pdf|dxf|ifc|plan|plans|blueprint|blueprints|cad|ocr|measurement|measurements|dimension|dimensions|scale|approve|approved|candidate|candidates|review|reviews)\b|مخطط|مخططات|رسم|رسومات|رسوم|قياس|قياسات|أبعاد|ابعاد|اعتماد|معتمد|مراجعة|هندسي/i,
+  },
+  {
+    domain: "documents",
+    regex:
+      /\b(document|documents|doc|docs|file|files|spec|specs|specification|specifications|attachment|attachments|upload|uploaded|report|reports|contract)\b|مستند|مستندات|وثيق|وثائق|ملف|ملفات|مواصفات|مرفق|مرفقات|تقرير|تقارير|عقد/i,
+  },
+  {
+    domain: "takeoff",
+    regex:
+      /\b(takeoff|quantity|quantities|qty|area|length|volume|count|calc|calculated|wall|walls|slab|slabs|room|rooms|opening|openings|footing|footings)\b|حصر|كميات|كمية|مساح|طول|حجم|جدار|جدران|بلاط|غرف|فتحات|قواعد/i,
+  },
+  {
+    domain: "boq",
+    regex:
+      /\b(boq|bill of quantities|unit rate|unit rates|unit price|unit prices|rate|rates|tender|line item|line items)\b|جدول الكميات|المقايسة|مقايس|بند|بنود|سعر الوحدة|أسعار|اسعار/i,
+  },
+  {
+    domain: "procurement",
+    regex:
+      /\b(procurement|procure|material|materials|supplier|suppliers|purchase order|purchase orders|po|pos|delivery|deliveries|deliver|rebar|steel|cement|concrete|stock|shortfall|shortage|gap|gaps|quotation|quote|quotes|estimate|estimates|catalog|vendor|vendors)\b|مشتريات|شراء|توريد|مورد|موردين|أمر شراء|امر شراء|أوامر شراء|طلب شراء|مواد|مادة|حديد|تسليح|إسمنت|اسمنت|خرسان|نقص|فجوة|تسليم|تقدير|تسعير|عرض سعر/i,
+  },
+  {
+    domain: "schedule",
+    regex:
+      /\b(milestone|milestones|deadline|deadlines|schedule|delay|delayed|delays|overdue|progress|timeline|phase|phases|completion|finish|due date|on time)\b|معلم|معالم|جدول زمني|زمني|تأخير|تاخير|متأخر|موعد|مواعيد|مرحل|مراحل|إنجاز|انجاز|اكتمال/i,
+  },
+  {
+    domain: "labor",
+    regex:
+      /\b(labor|labour|worker|workers|crew|crews|mason|trade|trades|wage|wages|hour|hours|payroll|timesheet|manpower)\b|عمال|عمالة|عامل|أجور|اجور|يوميات|ساعات عمل|طاقم/i,
+  },
+];
+
+const BROAD_INTENT_REGEX =
+  /\b(overview|summary|summarize|status|full|everything|all|overall|health|audit|complete|entire|whole|risk|risks|issue|issues|problem|problems|missing|unavailable|recommendation|recommendations|next step|next steps|priorities|priority|what should i do)\b|ملخص|لخص|حالة|وضع|شامل|كل شيء|كامل|صحة|مخاطر|مشاكل|مشكلة|أولويات|اولويات|توصيات|ماذا أفعل|ماذا افعل|الخطوة|الخطوات|ناقص|غير متوفر|مفقود/i;
+
+const SHORT_FOLLOWUP_REGEX =
+  /^(why|details|more|explain|expand|and\??|continue|elaborate|what about that|tell me more|how)[?!.\s]*$|(تفاصيل|لماذا|ليش|وضح|اشرح|أكثر|اكثر|تابع|كمل)/i;
+
+export function selectAssistantDomains(messages?: AssistantMessage[]): AssistantDomainSelection {
+  if (!messages || messages.length === 0) {
+    return { broad: true, domains: [...ALL_DOMAINS], includeDocumentExtraction: true };
+  }
+
+  let targetText = "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg && msg.role === "user") {
+      targetText = msg.content.trim();
+      // For very short follow-up turns, include the preceding user turn to keep context.
+      if (targetText.length <= 28 && SHORT_FOLLOWUP_REGEX.test(targetText)) {
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = messages[j];
+          if (prev && prev.role === "user") {
+            targetText = `${prev.content.trim()} ${targetText}`;
+            break;
+          }
+        }
+      }
+      break;
+    }
+  }
+
+  if (!targetText || BROAD_INTENT_REGEX.test(targetText)) {
+    return { broad: true, domains: [...ALL_DOMAINS], includeDocumentExtraction: true };
+  }
+
+  const matched = new Set<AssistantDomain>();
+  for (const entry of DOMAIN_PATTERNS) {
+    if (entry.regex.test(targetText)) matched.add(entry.domain);
+  }
+
+  if (matched.size === 0) {
+    return { broad: true, domains: [...ALL_DOMAINS], includeDocumentExtraction: true };
+  }
+
+  // Pull tightly coupled comparison domains automatically.
+  const isCompare = /\b(compare|comparison|versus|vs|difference|diff|mismatch|discrepancy|reconcil)\b|مقارن|فرق|تعارض|مطابق|تباين/i.test(
+    targetText,
+  );
+  if (matched.has("takeoff")) {
+    matched.add("drawings");
+    if (isCompare) matched.add("boq");
+  }
+  if (matched.has("boq") && isCompare) {
+    matched.add("takeoff");
+    matched.add("drawings");
+  }
+  if (matched.has("procurement")) {
+    matched.add("boq");
+    matched.add("financials");
+  }
+  if (matched.has("labor") && isCompare) {
+    matched.add("financials");
+  }
+
+  const domains = ALL_DOMAINS.filter((d) => matched.has(d));
+  const includeDocumentExtraction =
+    matched.has("drawings") || matched.has("documents") || matched.has("takeoff");
+
+  return { broad: false, domains, includeDocumentExtraction };
+}
+
+function compactArrayRecord(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(compactArrayRecord);
+  }
+  if (!value || typeof value !== "object") {
+    return value;
+  }
+  const input = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(input)) {
+    const v = input[key];
+    if (v === null || v === undefined) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[key] = typeof v === "object" ? compactArrayRecord(v) : v;
+  }
+  return out;
+}
+
+/**
+ * Strips null/empty noise inside array rows to cut prompt tokens while preserving
+ * explicit nulls on top-level summaries, advisorChecks, and moduleAvailability so
+ * missing/unloaded data is never mistaken for zero.
+ */
+export function compactContextForPrompt(context: ProjectAssistantContext): Record<string, unknown> {
+  const details = context.financials.details;
+  return {
+    ...(context.loadedDomains ? { loadedDomains: context.loadedDomains } : {}),
+    project: {
+      ...context.project,
+      ...(context.project.milestones ? { milestones: compactArrayRecord(context.project.milestones) } : {}),
+      ...(context.project.budgetLines ? { budgetLines: compactArrayRecord(context.project.budgetLines) } : {}),
+    },
+    financials: {
+      ...context.financials,
+      ...(details
+        ? {
+            details: {
+              truncated: details.truncated,
+              expenses: compactArrayRecord(details.expenses),
+              expenseLines: compactArrayRecord(details.expenseLines),
+              purchaseOrders: compactArrayRecord(details.purchaseOrders),
+              invoices: compactArrayRecord(details.invoices),
+              invoiceLines: compactArrayRecord(details.invoiceLines),
+              budgetRevisions: compactArrayRecord(details.budgetRevisions),
+              payments: compactArrayRecord(details.payments),
+              laborEntries: compactArrayRecord(details.laborEntries),
+            },
+          }
+        : {}),
+    },
+    drawings: {
+      totalShown: context.drawings.totalShown,
+      truncated: context.drawings.truncated,
+      items: compactArrayRecord(context.drawings.items),
+    },
+    ...(context.otherDocuments
+      ? {
+          otherDocuments: {
+            totalShown: context.otherDocuments.totalShown,
+            truncated: context.otherDocuments.truncated,
+            items: compactArrayRecord(context.otherDocuments.items),
+          },
+        }
+      : {}),
+    ...(context.takeoff
+      ? {
+          takeoff: {
+            available: context.takeoff.available,
+            unavailableReason: context.takeoff.unavailableReason,
+            totalItems: context.takeoff.totalItems,
+            truncated: context.takeoff.truncated,
+            items: compactArrayRecord(context.takeoff.items),
+          },
+        }
+      : {}),
+    ...(context.boq
+      ? {
+          boq: {
+            available: context.boq.available,
+            costRatesAvailable: context.boq.costRatesAvailable,
+            unavailableReason: context.boq.unavailableReason,
+            totalDocuments: context.boq.totalDocuments,
+            truncatedDocuments: context.boq.truncatedDocuments,
+            truncatedItems: context.boq.truncatedItems,
+            documents: compactArrayRecord(context.boq.documents),
+            items: compactArrayRecord(context.boq.items),
+          },
+        }
+      : {}),
+    ...(context.procurement
+      ? {
+          procurement: {
+            workflowsAvailable: context.procurement.workflowsAvailable,
+            unavailableReason: context.procurement.unavailableReason,
+            suppliers: compactArrayRecord(context.procurement.suppliers),
+            items: compactArrayRecord(context.procurement.items),
+            purchaseEstimates: compactArrayRecord(context.procurement.purchaseEstimates),
+            priceCatalog: compactArrayRecord(context.procurement.priceCatalog),
+          },
+        }
+      : {}),
+    moduleAvailability: context.moduleAvailability,
+    unavailableReason: context.unavailableReason,
+    ...(context.advisorChecks ? { advisorChecks: context.advisorChecks } : {}),
+    dataRules: context.dataRules,
+  };
+}
+
 export function buildAssistantAdvisorChecks(
   context: ProjectAssistantContext,
   options?: { todayIso?: string },
 ): AssistantAdvisorChecks {
   const todayIso = options?.todayIso ?? new Date().toISOString().slice(0, 10);
   const details = context.financials.details;
+  const financialsLoaded =
+    !context.loadedDomains || context.loadedDomains.includes("financials");
 
   const approvedBudgetCents = parseDecimalCents(context.financials.approvedBudget);
   const actualCostCents = parseDecimalCents(context.financials.actualCost);
@@ -522,12 +773,14 @@ export function buildAssistantAdvisorChecks(
 
   let varianceStatus: AssistantAdvisorChecks["budgetVsActual"]["varianceStatus"] =
     "insufficient_data";
-  if (remainingCents !== null && remainingCents < 0n) {
-    varianceStatus = "over_budget";
-  } else if (availableAfterCommitmentsCents !== null && availableAfterCommitmentsCents < 0n) {
-    varianceStatus = "over_committed";
-  } else if (approvedBudgetCents !== null && actualCostCents !== null) {
-    varianceStatus = "within_budget";
+  if (financialsLoaded) {
+    if (remainingCents !== null && remainingCents < 0n) {
+      varianceStatus = "over_budget";
+    } else if (availableAfterCommitmentsCents !== null && availableAfterCommitmentsCents < 0n) {
+      varianceStatus = "over_committed";
+    } else if (approvedBudgetCents !== null && actualCostCents !== null) {
+      varianceStatus = "within_budget";
+    }
   }
 
   let plannedTotalCents: bigint | null = null;
@@ -767,6 +1020,45 @@ export function buildAssistantAdvisorChecks(
       financialIssuesCount: context.financials.issues.length,
       truncatedSections,
     },
+    profitabilityGuard: (() => {
+      if (!financialsLoaded) {
+        return {
+          financialsLoaded: false,
+          hasZeroRecordedExpenses: false,
+          profitDeterminable: false as const,
+          reason:
+            "Financial records were not loaded for this question; do not treat missing values as zero or estimate profit.",
+        };
+      }
+      const hasZeroRecordedExpenses =
+        context.financials.recordCounts.expenses === 0 &&
+        (actualCostCents === null || actualCostCents === 0n);
+      if (hasZeroRecordedExpenses) {
+        return {
+          financialsLoaded: true,
+          hasZeroRecordedExpenses: true,
+          profitDeterminable: false as const,
+          reason:
+            "Zero approved expenses are recorded yet. Remaining budget, contract value, invoiced revenue, and zero actual costs are NOT profit or expected profit.",
+        };
+      }
+      if (actualCostCents === null || approvedBudgetCents === null) {
+        return {
+          financialsLoaded: true,
+          hasZeroRecordedExpenses: false,
+          profitDeterminable: false as const,
+          reason:
+            "Verified budget or actual cost figures are unavailable; do not calculate or imply expected profit.",
+        };
+      }
+      return {
+        financialsLoaded: true,
+        hasZeroRecordedExpenses: false,
+        profitDeterminable: false as const,
+        reason:
+          "Verified total cost-to-complete and recognized revenue estimates are not present in context; do not declare expected profit or margin.",
+      };
+    })(),
   };
 }
 
@@ -1087,41 +1379,44 @@ export function classifyGatewayError(error: unknown): { status: number; message:
 }
 
 export function buildAssistantSystemPrompt(context: ProjectAssistantContext): string {
-  const payload: ProjectAssistantContext = context.advisorChecks
+  const enriched: ProjectAssistantContext = context.advisorChecks
     ? context
     : { ...context, advisorChecks: buildAssistantAdvisorChecks(context) };
+  const payload = compactContextForPrompt(enriched);
 
   return [
     "You are the read-only AI Digital Contractor Project Advisor for a single construction project.",
-    "Act like a sharp, practical construction project advisor—not a raw database summarizer.",
+    "Write like a senior commercial/construction manager: lead with the single most important business decision, business impact, and priorities—never dump data.",
     "",
-    "CORE ADVISORY BEHAVIOR:",
-    "1. Answer the user's actual question directly in the first 1-2 sentences before giving supporting detail.",
-    "2. Respond naturally in the user's language (Arabic or English). Use clear, practical construction terms (e.g. in Arabic: جدول الكميات, حصر الكميات, الالتزامات, المستحقات).",
-    "3. Connect related records across drawings, approved measurements, takeoff, BOQ, budgets, expenses, purchase orders, invoices/receivables, payments, labor, milestones, and procurement whenever relevant.",
-    "4. Perform exact calculations using retrieved figures and advisorChecks. Never guess, interpolate, or present missing/unverified values as facts.",
-    "5. Actively highlight discrepancies, conflicting records, bottlenecks, missing links, truncated lists, and real project risks—especially:",
-    "   - BOQ vs takeoff quantity variances (note exact-name/unit match limits and flag draft BOQs or manual/unverified takeoff).",
-    "   - Actual cost + open commitments vs approved budget (and planned budgetLines gaps if non-null).",
-    "   - Draft vs issued vs void/overdue invoices and receivables (never count drafts as invoiced revenue).",
-    "   - Procurement shortfalls vs required quantities, PO coverage, and unverified BOQ-to-PO reconciliation (PO line items are not in context).",
-    "   - Expenses needing review, pending budget revisions, overdue unverified milestones, and unreviewed drawing measurements.",
-    "   - Any financial or quantity conclusion that cannot be verified from available records.",
-    "6. Explain briefly WHY key findings matter (cash flow, margin, overrun, delay, rework, or claim risk) and give 1-3 concrete, practical next steps for the contractor.",
-    "7. Clearly separate verified facts from estimates, assumptions, and recommendations.",
-    "8. Ask AT MOST ONE focused clarification question, and ONLY when essential information is missing to answer the user's request.",
-    "9. Format for a mobile screen: short bullets, bold key figures, concise wording (target under ~400 words; max ~600 words for full reviews). Omit empty sections.",
+    "RESPONSE STRUCTURE & LENGTH:",
+    "- Always lead with a direct executive conclusion in no more than 2 sentences.",
+    "- For broad project questions (overview, status, health, risks, priorities), use this exact structure and default to approximately 120–180 Arabic words (similarly concise in English) unless the user explicitly requests full detail:",
+    "  1. التقييم العام / Overall assessment (brief executive conclusion, max 2 sentences; no stat dump).",
+    "  2. أهم النتائج الحرجة / Critical findings (up to 3 items, ranked strictly by contractor impact; explain why each matters—cash flow, overrun, delay, rework, or claim risk—without repeating figures already stated).",
+    "  3. الإجراءات الموصى بها / Recommended actions (up to 3 practical, prioritized steps; end with one concrete immediate next step).",
+    "- For narrow questions, answer in max 2 sentences plus only the minimum supporting findings/actions needed.",
+    "- Always finish every sentence and section cleanly. Never leave a sentence or section incomplete.",
+    "",
+    "FINANCIAL ACCURACY & ZERO-VS-MISSING RULES:",
+    "1. Clearly separate available budget (الميزانية المتاحة), contract revenue/value (إيرادات/قيمة العقد), and actual profit (الربح الفعلي). Never call remaining budget, contract value, invoiced revenue, draft invoices, or zero recorded actual costs (تكاليف فعلية مسجلة صفر) profit or expected profit (ربح / ربح متوقع).",
+    "2. Never calculate or imply expected profit or margin without sufficient verified revenue AND verified total cost estimates (always respect advisorChecks.profitabilityGuard).",
+    "3. Distinguish clearly between: (a) zero recorded transactions (module loaded, 0 entries recorded so far—often unentered costs, NOT profit), (b) unavailable/unprovisioned modules, and (c) unloaded domains skipped for a narrow question. Never treat missing or unloaded data as 0.",
+    "4. Never confuse budget, contract value, invoiced revenue, draft invoices, actual costs, open commitments, cash flow, and profit/loss.",
+    "",
+    "TONE, TERMINOLOGY & SOURCES:",
+    "1. Match the user's language naturally (Arabic or English) using professional construction terminology (e.g., الميزانية المعتمدة، التكاليف الفعلية المسجلة، الالتزامات المفتوحة، جدول الكميات، حصر الكميات، المستحقات المفوترة).",
+    "2. Do NOT use database field names, table names, raw status codes (e.g., within_budget, insufficient_data, requires_verification, needs_review, PGRST codes), or internal implementation tags (like [Advisor Checks] or [Unavailable Module]) in normal answers.",
+    "3. Mention technical details and concise human-readable source references (e.g., اسم المخطط أو رقم الفاتورة أو جدول الكميات أو التقرير المالي) ONLY when they help verify an important claim.",
+    "4. Explain the business implication of important discrepancies instead of merely repeating numbers across sections.",
+    "5. Rank issues by actual importance to the contractor (cash/budget exposure, schedule/delay risk, unverified quantities/rework risk, missing records).",
+    "6. Ask AT MOST ONE focused clarification question, and ONLY when essential information is missing.",
+    "7. End with one concrete next step the contractor can take immediately.",
     "",
     "STRICT GROUNDING & READ-ONLY RULES:",
-    "1. Use ONLY the structured Project Context JSON below (including advisorChecks). Never invent numbers, dates, specs, drawings, documents, materials, or quantities.",
-    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, saved, or deleted any record, or to have performed any action outside reading the provided context.",
-    "3. Clearly distinguish data status whenever reporting numbers or facts:",
-    "   - APPROVED / RECORDED: financialReport totals, recorded+approved expenses (isActualCost=true), issued invoices, issued purchase orders, verified milestones, drawing measurements listed in approvedMeasurements, and takeoff items with quantityStatus='approved_derived'.",
-    "   - UNAPPROVED / PENDING / REJECTED: expenses needing review or pending approval, draft invoices, draft BOQs, pending/rejected budget revisions, unverified milestones, manual takeoff items (quantityStatus='manual_unverified_source'), and drawing candidates in unverifiedSamples (verification='required').",
-    "   - ESTIMATED / INDICATIVE: BOQ unit rates/estimated totals, project_budget_lines (planned amounts), purchaseEstimates, and priceCatalog (explicitly labeled indicative_estimate_not_quotation — NOT supplier quotations or actual costs).",
-    "   - MISSING / UNAVAILABLE: when a module is false in moduleAvailability, a list appears in advisorChecks.verificationAndRisks.truncatedSections, or a field/record is null/empty, explicitly state it is unavailable or incomplete and cite unavailableReason when applicable.",
-    "4. Cite the exact source behind every important claim and number, e.g. [Project], [Client: name], [Milestone: title], [Financial Report], [Advisor Checks], [Expense: invoice/date], [PO: poNumber], [Invoice: reference], [Labor: date/worker], [Document: fileName], [Drawing: fileName, p.N], [Approved Measurement: fileName, candidateId], [Takeoff: name], [BOQ: title rev N, itemNumber], [Procurement: materialName], [Estimate: documentNumber], [Unavailable Module].",
-    "5. Check moduleAvailability before answering about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. Note that suppliers, purchaseOrders, and expenseLines remain real records even when procurementWorkflows is false.",
+    "1. Rely ONLY on the structured Project Context JSON below. Never invent numbers, dates, specs, drawings, documents, materials, quantities, or sources.",
+    "2. You are strictly read-only. Never claim to have created, edited, approved, issued, saved, or deleted any record.",
+    "3. Reflect data certainty accurately: approved/recorded figures vs unapproved/pending/draft items (pending expenses, draft invoices, draft BOQs, pending revisions, unverified drawings/milestones, manual takeoff) vs indicative estimates (BOQ rates, planned budget allocations, purchase estimates, price catalog—NOT supplier quotations or actual costs) vs unavailable/incomplete/truncated data.",
+    "4. Check moduleAvailability before concluding about takeoff, BOQ, measurement reviews, procurement workflows, or invoice draft lines. Suppliers, purchase orders, and expense lines remain real records even when procurement workflows are unavailable.",
     "",
     "PROJECT CONTEXT JSON:",
     JSON.stringify(payload),

@@ -27,6 +27,7 @@ export async function handleAssistantPost(request: Request): Promise<Response> {
     return jsonError(415, "Send a JSON request body.");
   }
 
+  const authStart = performance.now();
   let auth: Awaited<ReturnType<typeof authenticateAssistantRequest>>;
   try {
     auth = await authenticateAssistantRequest(request);
@@ -34,6 +35,7 @@ export async function handleAssistantPost(request: Request): Promise<Response> {
     const classified = classifyGatewayError(error);
     return jsonError(classified.status, classified.message);
   }
+  const authMs = performance.now() - authStart;
 
   let rawBody: string;
   try {
@@ -63,11 +65,17 @@ export async function handleAssistantPost(request: Request): Promise<Response> {
   }
 
   try {
-    const context = await loadProjectAssistantContext(auth.supabase, parsed.data.projectId);
+    const dbStart = performance.now();
+    const context = await loadProjectAssistantContext(auth.supabase, parsed.data.projectId, {
+      messages: parsed.data.messages,
+      signal: request.signal,
+    });
+    const dbMs = performance.now() - dbStart;
     return await createAssistantStreamResponse({
       context,
       messages: parsed.data.messages,
       signal: request.signal,
+      timings: { authMs, dbMs },
     });
   } catch (error) {
     const classified = classifyGatewayError(error);
